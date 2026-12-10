@@ -1,0 +1,297 @@
+---
+title: "Metales en pelo de *Zalophus wollebaeki* — B1. Variación espacial (2014 y 2024; islas y colonias)"
+author: "Pedro Ignacio Dorado Díaz (Acho)"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    df-print: kable
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objetivo (plan v6)
+
+Variación espacial dentro de cada campaña, **por isla y por colonia**, para los 8 metales con inferencia (Zn, B, Cd, V, Hg, Cr, Al, As). Hg y Cr ya se tratan como el resto, censurados en 0,93 y 9,9 (D1).
+
+| Análisis | Campaña | Factor | Covariables | Crías |
+|----|----|----|----|----|
+| A14c | 2014 | Colonia (8) | — | 76–77 |
+| A14i | 2014 | Isla (6; Fernandina agrupa 3 colonias) | — | 76–77 |
+| A14c_s, A14i_s | 2014 | Colonia / isla | Sexo (complementario) | 66 |
+| A24i | 2024 | Isla (8) | Longitud + sexo | ≈ 70 |
+| A24c | 2024 | Colonia (9; Punta Mangle, n = 2, fuera) | Longitud + sexo | ≈ 68 |
+
+-   **Inferencia de nivel 1** (crías de las colonias muestreadas): una sola visita por colonia y campaña.
+-   **Modelo:** regresión lognormal censurada, contraste del factor por razón de verosimilitudes. Medias geométricas ajustadas e IC 95 %; pares con Holm.
+-   **Comprobación:** Peto–Peto con p por permutación (9999), sin covariables.
+-   **Regla de detectados:** un grupo con menos de 3 detectados, o con media estimada por debajo del umbral de censura, se da como «<LR». Sus pares se marcan como extrapolados.
+-   **FDR:** Benjamini–Hochberg dentro de cada análisis (familia de 8 metales).
+-   **Además:** contrastes dentro de isla (islas con ≥ 2 colonias de ≥ 3 crías), CCI entre colonias, gradientes de longitud y latitud a escala de colonia (nivel 2) y 2014 sin El Malecón.
+
+# Configuración
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(stringr); library(purrr)
+  library(ggplot2); library(survival); library(writexl); library(knitr)
+})
+source("funciones_censurados.R")
+
+METALES <- c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As")
+PARES_LRT <- c("As")           # pares por LRT en lugar de Wald (mucha censura)
+MIN_DET <- 3
+MIN_CRIAS <- 3                 # grupos con menos crías: fuera de la inferencia
+B_PERM <- 9999
+
+DIR_DAT <- file.path("salidas", "datos")
+DIR_TAB <- file.path("salidas", "B1", "tablas")
+DIR_FIG <- file.path("salidas", "B1", "figuras")
+walk(c(DIR_TAB, DIR_FIG), dir.create, showWarnings = FALSE, recursive = TRUE)
+theme_set(theme_bw(base_size = 11))
+
+larga <- readRDS(file.path(DIR_DAT, "base_larga.rds"))
+comprobar_umbral_unico(larga |> filter(!is.na(valor)))
+
+d24 <- larga |> filter(principal, campania == "2024 (nov-dic)", simbolo %in% METALES) |>
+  mutate(isla = factor(isla), colonia = factor(colonia), sexo = factor(sexo))
+media_l <- d24 |> distinct(sample_id, longitud) |> pull(longitud) |> mean(na.rm = TRUE)
+d24 <- d24 |> mutate(tam_c = longitud - media_l)
+d14 <- larga |> filter(principal, campania == "2014 (sep-oct)", simbolo %in% METALES) |>
+  mutate(isla = factor(isla), colonia = factor(colonia), sexo = factor(sexo))
+
+crias <- bind_rows(d14, d24) |> distinct(campania, isla, colonia, sample_id) |> count(campania, isla, colonia, name = "n")
+kable(crias, caption = "Crías por campaña, isla y colonia")
+```
+
+# Funciones del bloque
+
+```{r funciones_bloque}
+n_det_grupo <- function(dm) dm |> group_by(grupo) |> summarise(n = n(), n_det = sum(!censurado), .groups = "drop")
+
+pares_lrt <- function(dc, rhs, niveles) {
+  f1 <- ajustar_cens(dc, rhs); cb <- combn(niveles, 2)
+  map_dfr(seq_len(ncol(cb)), function(k) {
+    g2 <- as.character(dc$grupo); g2[g2 == cb[2, k]] <- cb[1, k]
+    tibble(nivel_1 = cb[1, k], nivel_2 = cb[2, k],
+           p_lrt = unname(lrt_survreg(f1, ajustar_cens(dc |> mutate(grupo = factor(g2)), rhs))["p"]))
+  })
+}
+
+# Un metal: modelo censurado con 'grupo' (+ covariables)
+analisis_metal <- function(dm, covs) {
+  rhs <- paste(c("grupo", covs), collapse = " + "); rhs0 <- if (length(covs)) paste(covs, collapse = " + ") else "1"
+  dc <- dm |> filter(!is.na(valor), if_all(any_of(covs), ~ !is.na(.x))) |> mutate(grupo = droplevels(grupo))
+  f1 <- ajustar_cens(dc, rhs); f0 <- ajustar_cens(dc, rhs0)
+  lr <- lrt_survreg(f1, f0)
+  nd <- n_det_grupo(dc)
+  prom <- intersect(covs, "sexo"); fij <- if ("tam_c" %in% covs) list(tam_c = 0) else list()
+  med <- medias_ajustadas(f1, dc, "grupo", promediar = if (length(prom)) prom else NULL, fijar = fij)
+  lr_m <- if (any(dc$censurado)) max(dc$valor[dc$censurado]) else -Inf
+  med_out <- med |> left_join(nd |> rename(nivel = grupo) |> mutate(nivel = as.character(nivel)), by = "nivel") |>
+    mutate(lr = lr_m, bajo_LR = mg < lr_m, presentable = n_det >= MIN_DET & !bajo_LR)
+  pocos <- as.character(nd$grupo[nd$n_det < MIN_DET])
+  pr <- contrastes_pares(f1, med, excluir = pocos)
+  if (nrow(pr) > 0) {
+    bajo <- med_out$nivel[med_out$bajo_LR]
+    pr <- pr |> mutate(extrapolada = nivel_1 %in% bajo | nivel_2 %in% bajo)
+    if (dm$simbolo[1] %in% PARES_LRT) {
+      pl <- pares_lrt(dc, rhs, setdiff(levels(dc$grupo), pocos))
+      pr <- pr |> left_join(pl, by = c("nivel_1", "nivel_2")) |> mutate(p = p_lrt, p_holm = p.adjust(p, "holm")) |> select(-p_lrt)
+    }
+  }
+  pp <- peto_peto_perm(dc$valor, dc$censurado, dc$grupo, B = B_PERM)
+  list(fit = f1, dc = dc, lr = lr, medias = med_out, pares = pr, pocos = pocos, pp = pp)
+}
+
+# Un análisis completo (8 metales) con familia BH
+analisis_espacial <- function(datos, factor_grupo, covs = character(0), etiqueta) {
+  dd <- datos |> mutate(grupo = .data[[factor_grupo]])
+  grandes <- dd |> distinct(sample_id, grupo) |> count(grupo) |> filter(n >= MIN_CRIAS) |> pull(grupo)
+  dd <- dd |> filter(grupo %in% grandes) |> mutate(grupo = droplevels(factor(grupo)))
+  res <- map(set_names(METALES), ~ analisis_metal(dd |> filter(simbolo == .x), covs))
+  familia <- map_dfr(METALES, ~ tibble(analisis = etiqueta, simbolo = .x, n = nrow(res[[.x]]$dc),
+                                       pct_cens = round(100 * mean(res[[.x]]$dc$censurado), 1),
+                                       chi2 = res[[.x]]$lr[["chi2"]], gl = res[[.x]]$lr[["gl"]], p = res[[.x]]$lr[["p"]],
+                                       p_PetoPeto_perm = res[[.x]]$pp[["p_perm"]],
+                                       grupos_menos_3_det = paste(res[[.x]]$pocos, collapse = ", "))) |>
+    mutate(q_FDR = p.adjust(p, "BH"), discrepancia = (p < 0.05) != (p_PetoPeto_perm < 0.05))
+  medias <- map_dfr(METALES, ~ res[[.x]]$medias |> mutate(analisis = etiqueta, simbolo = .x, .before = 1))
+  pares <- map_dfr(METALES, ~ res[[.x]]$pares |> mutate(analisis = etiqueta, simbolo = .x, .before = 1))
+  list(familia = familia, medias = medias, pares = pares, res = res, factor = factor_grupo, covs = covs)
+}
+
+tabla_familia <- function(a, titulo) {
+  a$familia |> transmute(Metal = simbolo, n, `% cens` = pct_cens, `χ²` = fmt_num(chi2, 1), gl, p = fmt_p(p), q = fmt_p(q_FDR),
+                         `Peto-Peto perm.` = fmt_p(p_PetoPeto_perm), Discrepancia = ifelse(discrepancia, "sí", "")) |>
+    kable(caption = titulo)
+}
+tabla_medias <- function(a, titulo) {
+  a$medias |> mutate(txt = ifelse(presentable, fmt_ic(mg, ic_inf, ic_sup), "<LR")) |>
+    select(simbolo, nivel, txt) |> pivot_wider(names_from = nivel, values_from = txt) |> kable(caption = titulo)
+}
+```
+
+# 2024
+
+```{r a2024}
+A24i <- analisis_espacial(d24, "isla", c("tam_c", "sexo"), "2024 por isla (longitud + sexo)")
+A24c <- analisis_espacial(d24, "colonia", c("tam_c", "sexo"), "2024 por colonia (longitud + sexo)")
+tabla_familia(A24i, "2024: diferencias entre islas (ajustado por longitud y sexo; BH en 8 metales)")
+tabla_medias(A24i, "2024: media geométrica ajustada (IC 95 %) por isla")
+tabla_familia(A24c, "2024: diferencias entre colonias (ajustado por longitud y sexo; Punta Mangle fuera, n = 2)")
+tabla_medias(A24c, "2024: media geométrica ajustada (IC 95 %) por colonia")
+```
+
+```{r covariables_2024}
+covs24 <- map_dfr(METALES, function(m) {
+  f1 <- A24i$res[[m]]$fit; cv <- coef_vcov(f1); nm <- grep("^sexo", names(cv$b), value = TRUE)
+  b <- cv$b[[nm]]; se <- sqrt(cv$V[nm, nm])
+  bind_rows(efecto_pct(f1, "tam_c", k = 10) |> mutate(termino = "Longitud (+10 cm)"),
+            tibble(pct_cambio = 100 * (exp(b) - 1), ic_inf = 100 * (exp(b - 1.96 * se) - 1),
+                   ic_sup = 100 * (exp(b + 1.96 * se) - 1), p = 2 * pnorm(-abs(b / se)),
+                   termino = paste0(sub("^sexo", "", nm), " frente a ", levels(d24$sexo)[1]))) |>
+    mutate(simbolo = m, .before = 1)
+})
+write_xlsx(covs24, file.path(DIR_TAB, "T1_04_covariables_2024.xlsx"))
+```
+
+# 2014
+
+```{r a2014}
+A14c <- analisis_espacial(d14, "colonia", character(0), "2014 por colonia")
+A14i <- analisis_espacial(d14, "isla", character(0), "2014 por isla")
+A14c_s <- analisis_espacial(d14, "colonia", "sexo", "2014 por colonia (+ sexo)")
+A14i_s <- analisis_espacial(d14, "isla", "sexo", "2014 por isla (+ sexo)")
+tabla_familia(A14c, "2014: diferencias entre colonias (sin ajuste; BH en 8 metales)")
+tabla_medias(A14c, "2014: media geométrica (IC 95 %) por colonia")
+tabla_familia(A14i, "2014: diferencias entre islas (sin ajuste; Fernandina agrupa 3 colonias)")
+tabla_medias(A14i, "2014: media geométrica (IC 95 %) por isla")
+bind_rows(A14c$familia, A14c_s$familia, A14i$familia, A14i_s$familia) |>
+  select(analisis, simbolo, n, p) |> mutate(p = fmt_p(p)) |>
+  pivot_wider(names_from = analisis, values_from = c(n, p)) |>
+  kable(caption = "2014: contraste espacial sin ajuste y ajustado por sexo (crías con sexo registrado)")
+```
+
+```{r guardar_tablas}
+todos <- list(A14c = A14c, A14i = A14i, A14c_s = A14c_s, A14i_s = A14i_s, A24i = A24i, A24c = A24c)
+write_xlsx(list(familias = bind_rows(map(todos, "familia")),
+                medias = bind_rows(map(todos, "medias")),
+                pares = bind_rows(map(todos, "pares"))),
+           file.path(DIR_TAB, "T1_01_espacial_todos.xlsx"))
+bind_rows(map(todos, "pares")) |> filter(p_holm < 0.05) |>
+  transmute(Análisis = analisis, Metal = simbolo, Comparación = paste(nivel_1, "/", nivel_2),
+            `Razón (IC 95 %)` = fmt_ic(razon_mg, ic_inf, ic_sup), `p Holm` = fmt_p(p_holm),
+            Extrapolada = ifelse(extrapolada, "†", "")) |>
+  kable(caption = "Pares con Holm < 0,05 (As por LRT; † = algún grupo por debajo del umbral)")
+```
+
+# Figuras de medias
+
+```{r figuras, fig.width=11, fig.height=7}
+fig_medias <- function(a, titulo, fichero) {
+  g <- a$medias |> filter(presentable) |>
+    ggplot(aes(nivel, mg)) + geom_pointrange(aes(ymin = ic_inf, ymax = ic_sup), size = 0.35, colour = "#2c7fb8") +
+    scale_y_log10() + facet_wrap(~ simbolo, scales = "free_y", nrow = 2) +
+    labs(x = NULL, y = "Media geométrica (mg/kg, log)", title = titulo) +
+    theme(axis.text.x = element_text(angle = 40, hjust = 1))
+  ggsave(file.path(DIR_FIG, fichero), g, width = 11, height = 7, dpi = 300); g
+}
+fig_medias(A24i, "2024: por isla (ajustado por longitud y sexo)", "F1_01_medias_2024_isla.png")
+fig_medias(A24c, "2024: por colonia (ajustado por longitud y sexo)", "F1_02_medias_2024_colonia.png")
+fig_medias(A14c, "2014: por colonia", "F1_03_medias_2014_colonia.png")
+fig_medias(A14i, "2014: por isla", "F1_04_medias_2014_isla.png")
+```
+
+# Colonias dentro de la misma isla (sin q)
+
+Islas con al menos dos colonias de ≥ 3 crías: Fernandina 2014 (3 colonias) y San Cristóbal 2024 (2). En 2024 se ajusta por longitud y sexo.
+
+```{r dentro_isla}
+dentro <- bind_rows(
+  map_dfr(METALES, function(m) { dm <- d14 |> filter(isla == "Fernandina", simbolo == m) |> mutate(grupo = droplevels(colonia))
+    a <- analisis_metal(dm, character(0)); tibble(campania = "2014", isla = "Fernandina", simbolo = m, p = a$lr[["p"]], p_PetoPeto_perm = a$pp[["p_perm"]]) }),
+  map_dfr(METALES, function(m) { dm <- d24 |> filter(isla == "San Cristóbal", simbolo == m) |> mutate(grupo = droplevels(colonia))
+    a <- analisis_metal(dm, c("tam_c", "sexo")); tibble(campania = "2024", isla = "San Cristóbal", simbolo = m, p = a$lr[["p"]], p_PetoPeto_perm = a$pp[["p_perm"]]) }))
+write_xlsx(dentro, file.path(DIR_TAB, "T1_05_colonias_dentro_isla.xlsx"))
+dentro |> mutate(across(starts_with("p"), fmt_p)) |> kable(caption = "Diferencias entre colonias de la misma isla")
+```
+
+# 2014 sin El Malecón (sin q)
+
+```{r sin_malecon}
+A14c_sm <- analisis_espacial(d14 |> filter(colonia != "El Malecón"), "colonia", character(0), "2014 por colonia sin El Malecón")
+sin_mal <- A14c_sm$familia |> select(simbolo, p_sin_malecon = p) |> left_join(A14c$familia |> select(simbolo, p_todas = p), by = "simbolo")
+write_xlsx(sin_mal, file.path(DIR_TAB, "T1_06_2014_sin_malecon.xlsx"))
+sin_mal |> mutate(across(starts_with("p"), fmt_p)) |> kable(caption = "2014: contraste entre colonias con y sin El Malecón")
+```
+
+# CCI entre colonias (descriptivo, sin p)
+
+Intercepto aleatorio de colonia en un modelo lognormal censurado (Gauss–Hermite).
+
+```{r cci}
+cci <- map_dfr(list(`2014` = d14, `2024` = d24) |> imap(~ .x |> mutate(camp = .y)), function(dd) {
+  map_dfr(METALES, function(m) { dm <- dd |> filter(simbolo == m, !is.na(valor))
+    r <- cen_ri(log(dm$valor), dm$censurado, matrix(1, nrow(dm), 1, dimnames = list(NULL, "(Intercept)")), dm$colonia)
+    tibble(campania = dd$camp[1], simbolo = m, sd_colonia = r$sd_u, sd_cria = r$sd_e, CCI = r$icc, conv = r$conv) })
+})
+write_xlsx(cci, file.path(DIR_TAB, "T1_07_CCI_colonia.xlsx"))
+cci |> mutate(CCI = round(CCI, 2)) |> select(campania, simbolo, CCI) |>
+  pivot_wider(names_from = campania, values_from = CCI) |> kable(caption = "CCI entre colonias por campaña")
+```
+
+# Gradientes geográficos (nivel 2: cada colonia es un punto; sin q)
+
+Longitud (oeste → este) y latitud (sur → norte) de la colonia como efecto fijo, con intercepto aleatorio de colonia. IC y p con t de (colonias − 2) gl. Razón por grado. En 2024 sin ajustar por talla, para comparar con 2014.
+
+```{r gradientes}
+grad <- map_dfr(list(`2014` = d14, `2024` = d24) |> imap(~ .x |> mutate(camp = .y)), function(dd) {
+  gl <- n_distinct(dd$colonia) - 2; tq <- qt(0.975, gl)
+  map_dfr(c("lon", "lat"), function(v) map_dfr(METALES, function(m) {
+    dm <- dd |> filter(simbolo == m, !is.na(valor))
+    r <- cen_ri(log(dm$valor), dm$censurado, model.matrix(as.formula(paste("~", v)), dm), dm$colonia)
+    b <- r$beta[[v]]; se <- r$se[[v]]
+    tibble(campania = dd$camp[1], coordenada = ifelse(v == "lon", "Longitud (hacia el este)", "Latitud (hacia el norte)"),
+           simbolo = m, gl = gl, razon_grado = exp(b), ic_inf = exp(b - tq * se), ic_sup = exp(b + tq * se),
+           p = 2 * pt(-abs(b / se), gl), conv = r$conv) }))
+})
+write_xlsx(grad, file.path(DIR_TAB, "T1_08_gradientes.xlsx"))
+grad |> transmute(campania, coordenada, simbolo, `Razón por grado (IC 95 %)` = fmt_ic(razon_grado, ic_inf, ic_sup), p = fmt_p(p)) |>
+  kable(caption = "Gradientes geográficos a escala de colonia")
+```
+
+```{r fig_gradiente, fig.width=11, fig.height=6}
+col_med <- bind_rows(d14, d24) |> filter(!is.na(valor)) |>
+  group_by(campania, simbolo, colonia, lon, lat) |>
+  group_modify(~ { q <- km_percentiles(.x$valor, .x$censurado); tibble(mediana = q[[2]], lr = if (any(.x$censurado)) max(.x$valor[.x$censurado]) else NA) }) |>
+  ungroup() |> mutate(bajo = is.na(mediana), y = ifelse(bajo, lr, mediana))
+g_grad <- ggplot(col_med, aes(lon, y, colour = campania)) +
+  geom_point(aes(shape = bajo), size = 2.2) + geom_smooth(method = "lm", se = FALSE, linewidth = 0.6) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 6), labels = c("Mediana KM", "Mediana < LR (en el LR)"), name = NULL) +
+  scale_y_log10() + facet_wrap(~ simbolo, scales = "free_y", nrow = 2) +
+  labs(x = "Longitud (°, oeste → este)", y = "Mediana por colonia (mg/kg, log)", colour = NULL,
+       title = "Mediana por colonia frente a la longitud geográfica") + theme(legend.position = "bottom")
+ggsave(file.path(DIR_FIG, "F1_05_gradiente_longitud.png"), g_grad, width = 11, height = 6, dpi = 300)
+g_grad
+```
+
+```{r guardar}
+saveRDS(list(A24i = A24i[c("familia", "medias", "pares")], A24c = A24c[c("familia", "medias", "pares")],
+             A14c = A14c[c("familia", "medias", "pares")], A14i = A14i[c("familia", "medias", "pares")],
+             A14c_s = A14c_s[c("familia", "medias", "pares")], A14i_s = A14i_s[c("familia", "medias", "pares")],
+             covs24 = covs24, dentro = dentro, sin_mal = sin_mal, cci = cci, grad = grad, crias = crias,
+             n24 = n_distinct(d24$sample_id), n14 = n_distinct(d14$sample_id)),
+        file.path("salidas", "B1", "b1_objetos.rds"))
+```
+
+```{r sesion}
+sessionInfo()
+```

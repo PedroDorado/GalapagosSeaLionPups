@@ -1,0 +1,360 @@
+---
+title: "Metales en pelo de *Zalophus wollebaeki* — B4. Comparación temporal 2014–2024"
+author: "Pedro Ignacio Dorado Díaz (Acho)"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    df-print: kable
+  docx:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objetivo
+
+Comparar 2014 (septiembre-octubre) y 2024 (noviembre-diciembre) (plan v4, B4). Son dos campañas, no una tendencia: la diferencia está confundida con la estación, la edad de las crías y diez años de almacenamiento del pelo de 2014. Todas las muestras se analizaron juntas (sin efecto de lote).
+
+-   **Entrada:** `salidas/datos/base_larga.rds` (B0). **Salidas:** `salidas/B4/tablas/`, `salidas/B4/figuras/`.
+
+| Conjunto | Estratos | n (2014 / 2024) | Papel |
+|----|----|----|----|
+| **Núcleo** | Barrington, Post Office, Punta Suárez (mismas colonias) | 30 / 30 | Principal |
+| **Ampliado** | Islas con ambos años (las tres + San Cristóbal y Fernandina; colonias no siempre iguales) | 68 / 47 | Secundario |
+
+**Nivel 1 (crías de las colonias muestreadas):**
+
+-   **Plan v6:** los 8 metales (Zn, B, Cd, V, Hg, Cr, Al, As) con el mismo modelo; Hg y Cr censurados en 0,93 y 9,9 (D1). Fe y raros solo detección descriptiva. Familia BH de 8 hipótesis por conjunto. Descriptiva colonia a colonia de las 4 colonias con ambos años (incluida Punta Mangle, n = 2 en 2024).
+-   **Zn, B, Cd, V, Hg, Cr, Al, As:** lognormal censurado año + estrato; LRT del año; razón 2024/2014 con IC 95 %. Interacción año × estrato (LRT); razones por estrato como contrastes explícitos de predicciones con la matriz completa de covarianzas (se comprueba que coinciden con la parametrización anidada).
+-   **Detección por año junto a cada razón.** Si un año supera el 30 % < LR, la magnitud depende de extrapolar la cola lognormal.
+-   **Hg y Cr, dos partes:** detección con CMH exacta estratificada; log-concentración entre detectados con `lm` (IC con t), condicionada a la detección.
+-   **Fe y elementos raros:** detección con prueba exacta, indicando el conjunto.
+-   **Verificación:** Peto-Peto estratificado con p por permutación del año dentro de cada estrato.
+-   **FDR:** familia de 11 hipótesis por conjunto (núcleo principal; ampliado, familia propia).
+
+**Escala de evento (núcleo):** razones por colonia, número de colonias con la misma dirección y p de la interacción. Sin contraste formal: con tres pares de eventos, una permutación que respete el evento solo tiene 2³ = 8 configuraciones (p bilateral mínima 0,25). No se usa una t pareada sobre los tres log-cocientes: con 2 gl ignora el error de muestreo dentro de colonia.
+
+**Nivel 2 (ampliado):** año + isla + intercepto aleatorio de evento (colonia × campaña). Lognormal censurado por máxima verosimilitud con cuadratura de Gauss–Hermite (`cen_ri`); Hg y Cr detectados con `lmer`. IC y p con t de (eventos − efectos fijos) gl. Sin q. Un cambio del ampliado se describe como sostenido a escala de evento solo si el IC de nivel 2 excluye 1. En el ampliado las colonias de San Cristóbal y Fernandina no son las mismas en los dos años: el año sigue confundido con la colonia.
+
+**Sensibilidades:** sexo (D6); núcleo + Punta Mangle; muestras 12 y 119 (D4 a y b); ampliado sin El Malecón 2014.
+
+# Configuración
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(stringr); library(purrr)
+  library(ggplot2); library(survival); library(vegan); library(permute); library(writexl); library(knitr)
+})
+source("funciones_censurados.R")
+
+ANIOS <- c("2014 (sep-oct)", "2024 (nov-dic)")
+COLONIAS_NUCLEO <- c("Barrington", "Post Office", "Punta Suárez")
+METALES_MODELO <- c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As")
+COLONIAS_AMBOS <- c(COLONIAS_NUCLEO, "Punta Mangle")
+METALES_RAROS <- c("Cu", "Mn", "Pb", "Co", "Mo", "Ni")
+METALES_MULTI <- c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As")
+MIN_DET <- 3
+B_PERM <- 9999
+SEMILLA <- 20261115
+
+DIR_DAT <- file.path("salidas", "datos")
+DIR_TAB <- file.path("salidas", "B4", "tablas")
+DIR_FIG <- file.path("salidas", "B4", "figuras")
+walk(c(DIR_TAB, DIR_FIG), dir.create, showWarnings = FALSE, recursive = TRUE)
+theme_set(theme_bw(base_size = 11))
+
+larga <- readRDS(file.path(DIR_DAT, "base_larga.rds"))
+comprobar_umbral_unico(larga |> filter(!is.na(valor)))
+```
+
+# Datos
+
+```{r datos}
+d_all <- larga |>
+  filter(principal, campania %in% ANIOS) |>
+  mutate(anio_f = factor(if_else(campania == ANIOS[1], "2014", "2024"), levels = c("2014", "2024")),
+         evento = paste(colonia, anio_f))
+stopifnot(all(COLONIAS_NUCLEO %in% d_all$colonia))
+islas_ambos <- d_all |> distinct(isla, anio_f) |> count(isla) |> filter(n == 2) |> pull(isla)
+
+prep_conj <- function(x, estr) x |> mutate(estrato = factor(.data[[estr]]))
+conjuntos <- list(
+  nucleo = d_all |> filter(colonia %in% COLONIAS_NUCLEO) |> prep_conj("colonia"),
+  ampliado = d_all |> filter(isla %in% islas_ambos) |> prep_conj("isla")
+)
+etiqueta_conj <- c(nucleo = "Núcleo (mismas colonias)", ampliado = "Ampliado (islas con ambos años)")
+
+map_dfr(names(conjuntos), function(cj) {
+  conjuntos[[cj]] |> distinct(sample_id, estrato, anio_f) |> count(estrato, anio_f) |>
+    pivot_wider(names_from = anio_f, values_from = n, values_fill = 0) |> mutate(conjunto = etiqueta_conj[[cj]], .before = 1)
+}) |> kable(caption = "Muestras por estrato y año")
+cat("Eventos en el ampliado:", n_distinct(conjuntos$ampliado$evento), "\n")
+```
+
+# Descriptiva por año
+
+```{r descriptiva}
+desc <- map_dfr(names(conjuntos), function(cj) {
+  conjuntos[[cj]] |> filter(!is.na(valor)) |> group_by(simbolo, anio_f) |>
+    group_modify(~ { q <- km_percentiles(.x$valor, .x$censurado)
+      tibble(n = nrow(.x), n_det = sum(!.x$censurado), pct_cens = round(100 * mean(.x$censurado), 1),
+             lr = if (any(.x$censurado)) max(.x$valor[.x$censurado]) else NA_real_,
+             mediana = q[[2]], p25 = q[[1]], p75 = q[[3]],
+             max_det = if (any(!.x$censurado)) max(.x$valor[!.x$censurado]) else NA_real_) }) |>
+    ungroup() |> mutate(conjunto = etiqueta_conj[[cj]], .before = 1)
+})
+write_xlsx(desc, file.path(DIR_TAB, "T4_01_descriptiva_por_anio.xlsx"))
+
+# Colonia a colonia: las 4 colonias con ambos años (descriptivo)
+desc_col <- d_all |> filter(colonia %in% COLONIAS_AMBOS, simbolo %in% METALES_MODELO, !is.na(valor)) |>
+  group_by(simbolo, colonia, anio_f) |>
+  group_modify(~ { q <- km_percentiles(.x$valor, .x$censurado)
+    lr <- if (any(.x$censurado)) max(.x$valor[.x$censurado]) else NA_real_
+    tibble(n = nrow(.x), n_det = sum(!.x$censurado), lr = lr,
+           mediana = q[[2]], p25 = q[[1]], p75 = q[[3]],
+           valores = if (nrow(.x) <= 3) paste(ifelse(.x$censurado, paste0("<", .x$valor), .x$valor), collapse = "; ") else NA_character_) }) |>
+  ungroup() |> mutate(mediana_txt = ifelse(is.na(mediana), paste0("<", lr), fmt_num(mediana)))
+write_xlsx(desc_col, file.path(DIR_TAB, "T4_09_descriptiva_4_colonias.xlsx"))
+desc_col |> mutate(txt = ifelse(!is.na(valores), paste0("[", valores, "]"), mediana_txt)) |>
+  select(simbolo, colonia, anio_f, txt) |> pivot_wider(names_from = c(colonia, anio_f), values_from = txt) |>
+  kable(caption = "Mediana KM por colonia y año en las 4 colonias con ambos años (Punta Mangle 2024: los 2 valores)")
+```
+
+# Nivel 1: modelo censurado (8 metales)
+
+```{r modelo}
+det_por_anio <- function(dm) {
+  t <- dm |> group_by(anio_f) |> summarise(det = sum(!censurado), n = n(), .groups = "drop")
+  tibble(det_2014 = t$det[t$anio_f == "2014"], n_2014 = t$n[t$anio_f == "2014"],
+         det_2024 = t$det[t$anio_f == "2024"], n_2024 = t$n[t$anio_f == "2024"])
+}
+efecto_anio <- function(dat, m) {
+  dm <- dat |> filter(simbolo == m, !is.na(valor))
+  f1 <- ajustar_cens(dm, "anio_f + estrato"); f0 <- ajustar_cens(dm, "estrato")
+  fi <- ajustar_cens(dm, "anio_f * estrato"); fn <- ajustar_cens(dm, "estrato + estrato:anio_f")
+  lr <- lrt_survreg(f1, f0); li <- lrt_survreg(fi, f1)
+  cv <- coef_vcov(f1); b <- cv$b[["anio_f2024"]]; se <- sqrt(cv$V["anio_f2024", "anio_f2024"])
+  # razones por estrato: contrastes explícitos de predicciones; comprobación con la anidada
+  re <- razones_estrato(fi, dm)
+  nm <- paste0("estrato", re$estrato, ":anio_f2024")
+  stopifnot(abs(fi$loglik[2] - fn$loglik[2]) < 1e-6, max(abs(re$log_razon - coef(fn)[nm])) < 1e-5)
+  ndet <- dm |> group_by(estrato, anio_f) |> summarise(n = n(), d = sum(!censurado), .groups = "drop") |>
+    pivot_wider(names_from = anio_f, values_from = c(n, d))
+  pp <- peto_peto_perm(dm$valor, dm$censurado, dm$anio_f, dm$estrato, B = B_PERM)
+  dpa <- det_por_anio(dm)
+  list(
+    global = tibble(simbolo = m, hipotesis = "Concentración (modelo censurado)", n = nrow(dm),
+                    pct_cens = round(100 * mean(dm$censurado), 1), estimacion = exp(b),
+                    ic_inf = exp(b - 1.96 * se), ic_sup = exp(b + 1.96 * se), p = unname(lr["p"]),
+                    p_interaccion = unname(li["p"]), p_PetoPeto_perm = pp[["p_perm"]], sigma_log = f1$scale) |>
+      bind_cols(dpa) |>
+      mutate(magnitud_extrapolada = pmax(1 - det_2014 / n_2014, 1 - det_2024 / n_2024) > 0.30),
+    por_estrato = re |> mutate(simbolo = m, tipo = "Modelo censurado", .before = 1) |>
+      left_join(ndet |> mutate(estrato = as.character(estrato)), by = "estrato") |>
+      mutate(presentable = d_2014 >= MIN_DET & d_2024 >= MIN_DET)
+  )
+}
+res_modelo <- map(set_names(names(conjuntos)), function(cj) {
+  r <- map(METALES_MODELO, ~ efecto_anio(conjuntos[[cj]], .x))
+  list(global = bind_rows(map(r, "global")), por_estrato = bind_rows(map(r, "por_estrato")))
+})
+```
+
+# Detección de Fe y elementos raros (descriptivo)
+
+```{r deteccion}
+res_det <- bind_rows(
+  map_dfr(names(conjuntos), function(cj) map_dfr(c("Fe", METALES_RAROS), function(m) {
+    dm <- conjuntos[[cj]] |> filter(simbolo == m); cmh <- deteccion_cmh(dm$censurado, dm$anio_f, dm$estrato)
+    tibble(conjunto = etiqueta_conj[[cj]], simbolo = m, prueba = "CMH exacta estratificada",
+           OR = cmh[["or"]], ic_inf = cmh[["ic_inf"]], ic_sup = cmh[["ic_sup"]], p = cmh[["p"]]) |> bind_cols(det_por_anio(dm)) })),
+  map_dfr(c("Fe", METALES_RAROS), function(m) {
+    dm <- d_all |> filter(simbolo == m)
+    tb <- table(factor(!dm$censurado, c(FALSE, TRUE)), dm$anio_f); ft <- fisher.test(tb)
+    tibble(conjunto = "Todas (150 crías)", simbolo = m, prueba = "Fisher exacta", OR = unname(ft$estimate),
+           ic_inf = ft$conf.int[1], ic_sup = ft$conf.int[2], p = ft$p.value) |> bind_cols(det_por_anio(dm)) })
+) |> mutate(pct_det_2014 = round(100 * det_2014 / n_2014, 1), pct_det_2024 = round(100 * det_2024 / n_2024, 1))
+write_xlsx(res_det, file.path(DIR_TAB, "T4_04_deteccion_por_anio.xlsx"))
+res_det |> transmute(Conjunto = conjunto, Metal = simbolo, `2014` = sprintf("%d/%d", det_2014, n_2014),
+                     `2024` = sprintf("%d/%d", det_2024, n_2024), Prueba = prueba, p = fmt_p(p)) |>
+  kable(caption = "Detección por año (Fe y elementos raros)")
+```
+
+# Familias de 8 hipótesis (nivel 1)
+
+```{r global}
+global <- map_dfr(names(conjuntos), function(cj) {
+  res_modelo[[cj]]$global |>
+    mutate(conjunto = etiqueta_conj[[cj]], .before = 1, q_FDR = p.adjust(p, "BH"),
+           discrepancia = (p < 0.05) != (p_PetoPeto_perm < 0.05))
+})
+stopifnot(all(table(global$conjunto) == 8))
+write_xlsx(global, file.path(DIR_TAB, "T4_02_efecto_anio.xlsx"))
+global |>
+  transmute(Conjunto = conjunto, Metal = simbolo, Hipótesis = hipotesis,
+            `Detectados 2014 / 2024` = sprintf("%d/%d → %d/%d", det_2014, n_2014, det_2024, n_2024),
+            `Razón u OR (IC 95 %)` = fmt_ic(estimacion, ic_inf, ic_sup), p = fmt_p(p), q = fmt_p(q_FDR),
+            `p interacción` = fmt_p(p_interaccion), `Peto-Peto perm.` = fmt_p(p_PetoPeto_perm),
+            `Magnitud extrapolada` = ifelse(magnitud_extrapolada %in% TRUE, "sí", "")) |>
+  kable(caption = "Diferencias 2024/2014 (nivel 1). Razón de medias geométricas")
+```
+
+# Escala de evento: razones por colonia o isla
+
+```{r por_estrato}
+por_estrato <- map_dfr(names(conjuntos), ~ res_modelo[[.x]]$por_estrato |>
+                         mutate(conjunto = etiqueta_conj[[.x]], .before = 1))
+write_xlsx(por_estrato, file.path(DIR_TAB, "T4_03_razon_por_estrato.xlsx"))
+
+escala_evento <- por_estrato |> filter(conjunto == etiqueta_conj[["nucleo"]]) |>
+  group_by(simbolo, tipo) |>
+  summarise(razones = paste(sprintf("%s %s", estrato, ifelse(presentable, fmt_num(razon), "n.e.")), collapse = "; "),
+            misma_direccion = sprintf("%d de %d", max(sum(log_razon[presentable] > 0), sum(log_razon[presentable] < 0)), sum(presentable)),
+            .groups = "drop") |>
+  left_join(global |> filter(conjunto == etiqueta_conj[["nucleo"]]) |>
+              select(simbolo, p_interaccion), by = "simbolo")
+write_xlsx(escala_evento, file.path(DIR_TAB, "T4_08_escala_evento_nucleo.xlsx"))
+kable(escala_evento |> mutate(p_interaccion = fmt_p(p_interaccion)),
+      caption = "Núcleo a escala de evento: razón 2024/2014 por colonia (n.e.: < 3 detectados en algún año)")
+```
+
+```{r fig_estratos, fig.width=10, fig.height=6}
+g3 <- por_estrato |> filter(conjunto == etiqueta_conj[["nucleo"]], presentable) |>
+  mutate(simbolo = factor(simbolo, levels = METALES_MODELO)) |>
+  ggplot(aes(razon, estrato)) + geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup), colour = "#2c7fb8", size = 0.3) +
+  scale_x_log10() + facet_wrap(~ simbolo, scales = "free_x") +
+  labs(x = "Razón 2024/2014 (escala log)", y = NULL, title = "Núcleo: razón por colonia")
+ggsave(file.path(DIR_FIG, "F4_03_razon_por_colonia.png"), g3, width = 10, height = 6, dpi = 300)
+g3
+```
+
+# Nivel 2: ampliado con intercepto aleatorio de evento
+
+```{r nivel2}
+da <- conjuntos$ampliado
+n_ev <- n_distinct(da$evento)
+nivel2 <- bind_rows(
+  map_dfr(METALES_MODELO, function(m) {
+    dm <- da |> filter(simbolo == m, !is.na(valor))
+    X <- model.matrix(~ anio_f + estrato, dm); gl <- n_ev - ncol(X); tq <- qt(0.975, gl)
+    r <- cen_ri(log(dm$valor), dm$censurado, X, dm$evento)
+    b <- r$beta[["anio_f2024"]]; se <- r$se[["anio_f2024"]]
+    tibble(simbolo = m, tipo = "Modelo censurado + evento aleatorio", n = nrow(dm), gl = gl,
+           razon = exp(b), ic_inf = exp(b - tq * se), ic_sup = exp(b + tq * se), p = 2 * pt(-abs(b / se), gl),
+           sd_evento = r$sd_u, sd_cria = r$sd_e, conv = r$conv)
+  })
+) |> mutate(sostenido_evento = ic_inf > 1 | ic_sup < 1)
+# comprobación de cen_ri frente a lme4 (ML) en un elemento sin censurados
+zz <- da |> filter(simbolo == "Zn", !is.na(valor), !censurado)
+chk <- cen_ri(log(zz$valor), zz$censurado, model.matrix(~ anio_f + estrato, zz), zz$evento)
+ml <- lme4::lmer(log(valor) ~ anio_f + estrato + (1 | evento), zz, REML = FALSE)
+stopifnot(max(abs(chk$beta - lme4::fixef(ml))) < 1e-3)
+nivel1_ampl <- global |> filter(conjunto == etiqueta_conj[["ampliado"]]) |>
+  select(simbolo, razon_n1 = estimacion, ic_inf_n1 = ic_inf, ic_sup_n1 = ic_sup, p_n1 = p)
+nivel2 <- nivel2 |> left_join(nivel1_ampl, by = "simbolo")
+write_xlsx(nivel2, file.path(DIR_TAB, "T4_07_nivel2_ampliado.xlsx"))
+nivel2 |> transmute(Metal = simbolo, `Nivel 1 (IC 95 %)` = fmt_ic(razon_n1, ic_inf_n1, ic_sup_n1),
+                    `Nivel 2 (IC 95 %, t)` = fmt_ic(razon, ic_inf, ic_sup), gl, `p nivel 2` = fmt_p(p),
+                    `DE entre eventos` = fmt_num(sd_evento), `Sostenido a escala de evento` = ifelse(sostenido_evento, "sí", "no")) |>
+  kable(caption = paste0("Ampliado: año + isla con y sin intercepto aleatorio de evento (", n_ev, " eventos)"))
+```
+
+# Multivariante (nivel 1)
+
+PERMANOVA sobre u-scores con permutaciones del año dentro de cada estrato (`strata`). Crías con algún valor anulado (12, 119) fuera.
+
+```{r permanova}
+u_score <- function(valor, censurado) { x <- a_rangos(valor, censurado); 2 * rank(x, ties.method = "average") - (length(x) + 1) }
+perm_anio <- function(cj, metales, etiqueta) {
+  w <- conjuntos[[cj]] |> filter(simbolo %in% metales) |> group_by(sample_id) |> filter(!any(is.na(valor))) |> ungroup()
+  dat <- w |> group_by(simbolo) |> mutate(u = u_score(valor, censurado)) |> ungroup()
+  U <- dat |> select(sample_id, simbolo, u) |> pivot_wider(names_from = simbolo, values_from = u) |>
+    left_join(dat |> distinct(sample_id, estrato, anio_f), by = "sample_id")
+  D <- dist(scale(U[metales]))
+  set.seed(SEMILLA)
+  ctrl <- how(blocks = U$estrato, nperm = B_PERM)
+  a <- adonis2(D ~ anio_f, data = U, permutations = ctrl)
+  a2 <- adonis2(D ~ estrato + anio_f, data = U, by = "margin", permutations = ctrl)
+  set.seed(SEMILLA)
+  bd <- permutest(betadisper(D, U$anio_f), permutations = B_PERM)
+  tibble(conjunto = etiqueta_conj[[cj]], metales = etiqueta, n = nrow(U),
+         R2_anio = a2["anio_f", "R2"], F_anio = a2["anio_f", "F"], p_anio = a2["anio_f", "Pr(>F)"],
+         p_dispersion = bd$tab$`Pr(>F)`[1])
+}
+perm <- bind_rows(map_dfr(names(conjuntos), ~ perm_anio(.x, METALES_MULTI, "Todos")),
+                  map_dfr(names(conjuntos), ~ perm_anio(.x, setdiff(METALES_MULTI, c("Hg", "Cr")), "Sin Hg ni Cr")))
+write_xlsx(perm, file.path(DIR_TAB, "T4_05_permanova_anio.xlsx"))
+perm |> mutate(across(c(R2_anio), ~ fmt_num(.x, 3)), across(starts_with("p_"), fmt_p)) |>
+  kable(caption = "PERMANOVA del año (marginal, ajustado por estrato; permutaciones dentro de estrato)")
+```
+
+# Sensibilidades (sin q)
+
+```{r sensibilidad}
+ratio_cens <- function(dm, rhs1 = "anio_f + estrato", rhs0 = "estrato") {
+  dm <- dm |> filter(!is.na(valor))
+  f1 <- ajustar_cens(dm, rhs1); f0 <- ajustar_cens(dm, rhs0)
+  cv <- coef_vcov(f1); b <- cv$b[["anio_f2024"]]; se <- sqrt(cv$V["anio_f2024", "anio_f2024"])
+  tibble(n = nrow(dm), razon = exp(b), ic_inf = exp(b - 1.96 * se), ic_sup = exp(b + 1.96 * se), p = unname(lrt_survreg(f1, f0)["p"]))
+}
+nuc <- conjuntos$nucleo
+nuc_pm <- d_all |> filter(colonia %in% c(COLONIAS_NUCLEO, "Punta Mangle")) |> prep_conj("colonia")
+amp_sm <- conjuntos$ampliado |> filter(colonia != "El Malecón")
+sens <- bind_rows(
+  map_dfr(METALES_MODELO, ~ ratio_cens(nuc |> filter(simbolo == .x, !is.na(sexo)), "anio_f + estrato + sexo", "estrato + sexo") |>
+            mutate(simbolo = .x, analisis = "Núcleo + sexo (D6)")),
+  map_dfr(METALES_MODELO, ~ ratio_cens(nuc_pm |> filter(simbolo == .x)) |> mutate(simbolo = .x, analisis = "Núcleo + Punta Mangle")),
+  map_dfr(METALES_MODELO, ~ ratio_cens(amp_sm |> filter(simbolo == .x)) |> mutate(simbolo = .x, analisis = "Ampliado sin El Malecón 2014"))
+) |> relocate(analisis, simbolo)
+write_xlsx(sens, file.path(DIR_TAB, "T4_06_sensibilidad.xlsx"))
+sens |> transmute(Análisis = analisis, Metal = simbolo, n, `Razón (IC 95 %)` = fmt_ic(razon, ic_inf, ic_sup), p = fmt_p(p)) |>
+  kable(caption = "Sensibilidades del efecto del año")
+```
+
+# Figuras
+
+```{r fig_forest, fig.width=9, fig.height=5}
+forest <- bind_rows(
+  global |> transmute(simbolo, analisis = conjunto, razon = estimacion, ic_inf, ic_sup),
+  nivel2 |> transmute(simbolo, analisis = "Ampliado, nivel 2 (evento aleatorio)", razon, ic_inf, ic_sup)) |>
+  mutate(simbolo = factor(simbolo, levels = rev(METALES_MODELO)))
+g1 <- ggplot(forest, aes(razon, simbolo, colour = analisis)) +
+  geom_vline(xintercept = 1, linetype = 2, colour = "grey50") +
+  geom_pointrange(aes(xmin = ic_inf, xmax = ic_sup), position = position_dodge(width = 0.6)) +
+  scale_x_log10() + labs(x = "Razón 2024/2014 (escala log)", y = NULL, colour = NULL, title = "Diferencia 2014 → 2024") +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+ggsave(file.path(DIR_FIG, "F4_01_razon_2024_2014.png"), g1, width = 9, height = 6, dpi = 300)
+g1
+```
+
+```{r fig_puntos, fig.width=11, fig.height=7}
+dfig <- d_all |> filter(colonia %in% COLONIAS_AMBOS, simbolo %in% METALES_MODELO, !is.na(valor)) |>
+  mutate(estado = if_else(censurado, "Por debajo del LR (en el LR)", "Detectado"))
+g2 <- ggplot(dfig, aes(colonia, valor, colour = anio_f)) +
+  geom_point(aes(shape = estado), position = position_jitterdodge(jitter.width = 0.15, dodge.width = 0.6), size = 1.6) +
+  scale_shape_manual(values = c(16, 6), name = NULL) + scale_y_log10() + facet_wrap(~ simbolo, scales = "free_y") +
+  labs(x = NULL, y = "mg/kg (escala log)", colour = NULL, title = "Colonias con ambos años: concentraciones por colonia y año") +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1), legend.position = "bottom")
+ggsave(file.path(DIR_FIG, "F4_02_nucleo_por_colonia.png"), g2, width = 11, height = 7, dpi = 300)
+g2
+```
+
+```{r objetos}
+saveRDS(list(conjuntos = conjuntos, desc = desc, desc_col = desc_col, global = global, por_estrato = por_estrato, escala_evento = escala_evento,
+             res_det = res_det, nivel2 = nivel2, perm = perm, sens = sens, n_eventos_ampliado = n_ev),
+        file.path("salidas", "B4", "b4_objetos.rds"))
+```
+
+```{r sesion}
+sessionInfo()
+```

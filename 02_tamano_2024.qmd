@@ -1,0 +1,172 @@
+---
+title: "Metales en pelo de *Zalophus wollebaeki* — B2. Relación con el tamaño de la cría (crucero 2024 nov-dic)"
+author: "Pedro Ignacio Dorado Díaz (Acho)"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    df-print: kable
+  docx:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objetivo
+
+Estudiar si la concentración de cada metal se asocia con el tamaño de la cría (longitud y peso), como aproximación a la edad y a la fase de lactancia. Solo se usa la campaña de 2024 nov-dic, la única con morfometría (en 2014 no hay).
+
+-   **Entrada:** `salidas/datos/base_larga.rds` (B0).
+-   **Salidas:** `salidas/B2/tablas/` y `salidas/B2/figuras/`.
+
+Para cada metal y cada medida de tamaño se calculan:
+
+1.  **Tau de Kendall con censurados** (sin ajustar).
+2.  **Modelo marginal:** regresión censurada lognormal con tamaño + sexo.
+3.  **Modelo dentro de isla:** tamaño + sexo + isla. Separa el efecto del tamaño de las diferencias entre islas, que también difieren en tamaño.
+
+El efecto se expresa como % de cambio en la concentración por +10 cm de longitud o por +1 kg de peso.
+
+**Hg y Cr (plan v6, D1):** censurados en 0,93 y 9,9 y analizados con el mismo modelo censurado que el resto.
+
+**FDR:** una familia de 8 hipótesis (8 metales) por medida de tamaño y modelo. Inferencia de nivel 1 (crías de las colonias muestreadas).
+
+# Configuración
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(stringr); library(purrr)
+  library(ggplot2); library(survival); library(writexl); library(knitr)
+})
+source("funciones_censurados.R")
+
+CAMPANIA <- "2024 (nov-dic)"
+METALES_MODELO <- c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As")
+TAMANOS <- c(longitud = 10, peso = 1)   # unidades para expresar el efecto
+
+DIR_DAT <- file.path("salidas", "datos")
+DIR_TAB <- file.path("salidas", "B2", "tablas")
+DIR_FIG <- file.path("salidas", "B2", "figuras")
+walk(c(DIR_TAB, DIR_FIG), dir.create, showWarnings = FALSE, recursive = TRUE)
+theme_set(theme_bw(base_size = 11))
+
+larga <- readRDS(file.path(DIR_DAT, "base_larga.rds"))
+comprobar_umbral_unico(larga |> filter(!is.na(valor)))
+
+d <- larga |>
+  filter(principal, campania == CAMPANIA, !is.na(valor)) |>
+  mutate(isla = factor(isla), sexo = factor(sexo))
+```
+
+# Tamaño de las crías
+
+```{r tamano}
+morfo <- d |> distinct(sample_id, isla, sexo, peso, longitud)
+cor_pl <- cor.test(morfo$peso, morfo$longitud, method = "spearman", exact = FALSE)
+cat(sprintf("Peso disponible: %d | Longitud disponible: %d | Spearman peso-longitud: %.2f (p %s)\n",
+            sum(!is.na(morfo$peso)), sum(!is.na(morfo$longitud)), cor_pl$estimate, fmt_p(cor_pl$p.value)))
+
+t_morfo <- morfo |> group_by(isla) |>
+  summarise(n = n(),
+            longitud = fmt_ic(median(longitud, na.rm = TRUE), quantile(longitud, .25, na.rm = TRUE),
+                              quantile(longitud, .75, na.rm = TRUE), 1),
+            peso = fmt_ic(median(peso, na.rm = TRUE), quantile(peso, .25, na.rm = TRUE),
+                          quantile(peso, .75, na.rm = TRUE), 1), .groups = "drop")
+kw_l <- kruskal.test(longitud ~ isla, data = morfo)$p.value
+kw_p <- kruskal.test(peso ~ isla, data = morfo)$p.value
+write_xlsx(t_morfo, file.path(DIR_TAB, "T2_01_tamano_por_isla.xlsx"))
+kable(t_morfo, caption = paste0("Mediana (P25–P75) de longitud (cm) y peso (kg) por isla. Kruskal-Wallis: longitud p ",
+                                fmt_p(kw_l), "; peso p ", fmt_p(kw_p)))
+```
+
+```{r fig_tamano, fig.width=7, fig.height=5}
+g0 <- ggplot(morfo, aes(longitud, peso, colour = isla)) +
+  geom_point(size = 2) +
+  labs(x = "Longitud total (cm)", y = "Peso corregido (kg)", colour = NULL,
+       title = paste0("Peso y longitud de las crías, ", CAMPANIA))
+ggsave(file.path(DIR_FIG, "F2_01_peso_longitud.png"), g0, width = 7, height = 5, dpi = 300)
+g0
+```
+
+# Metales con modelo censurado
+
+```{r modelos}
+res <- map_dfr(METALES_MODELO, function(m) {
+  map_dfr(names(TAMANOS), function(tv) {
+    k <- TAMANOS[[tv]]
+    dm <- d |> filter(simbolo == m) |> mutate(tam = .data[[tv]])
+    kd <- kendall_cens(dm$valor, dm$censurado, dm$tam, rep(FALSE, nrow(dm)))
+    dc <- dm |> filter(!is.na(tam), !is.na(sexo))
+    f_marg <- ajustar_cens(dc, "tam + sexo")
+    f_isla <- ajustar_cens(dc, "tam + sexo + isla")
+    bind_rows(
+      efecto_pct(f_marg, "tam", k) |> mutate(modelo = "Marginal (tamaño + sexo)"),
+      efecto_pct(f_isla, "tam", k) |> mutate(modelo = "Dentro de isla (+ isla)")
+    ) |>
+      mutate(simbolo = m, tamano = tv, unidad = if (tv == "longitud") "+10 cm" else "+1 kg",
+             n = nrow(dc), pct_cens = round(100 * mean(dc$censurado), 1),
+             tau_kendall = kd[["tau"]], p_kendall = kd[["p"]], .before = 1)
+  })
+})
+
+res |>
+  transmute(Metal = simbolo, Tamaño = paste(tamano, unidad), n, `% cens` = pct_cens,
+            `tau Kendall` = fmt_num(tau_kendall), `p Kendall` = fmt_p(p_kendall),
+            Modelo = modelo, `% cambio (IC 95 %)` = fmt_ic(pct_cambio, ic_inf, ic_sup, 1),
+            p = fmt_p(p)) |>
+  kable(caption = "Asociación metal–tamaño. % de cambio en la concentración por unidad de tamaño (q en la tabla de familia)")
+```
+
+# Familias de FDR
+
+Una familia de 8 hipótesis por medida de tamaño y modelo.
+
+```{r fdr}
+res <- res |> group_by(tamano, modelo) |> mutate(n_hip = n(), q_FDR = p.adjust(p, "BH")) |> ungroup()
+stopifnot(all(res$n_hip == 8))
+write_xlsx(res, file.path(DIR_TAB, "T2_02_metal_tamano_censurado.xlsx"))
+res |> filter(tamano == "longitud") |>
+  transmute(Modelo = modelo, Metal = simbolo, `% cambio por +10 cm (IC 95 %)` = fmt_ic(pct_cambio, ic_inf, ic_sup, 1),
+            p = fmt_p(p), q = fmt_p(q_FDR)) |>
+  kable(caption = "Longitud: familias de 8 hipótesis (BH)")
+```
+
+# Figuras
+
+```{r fig_metales, fig.width=11, fig.height=7}
+dfig <- d |> filter(simbolo %in% METALES_MODELO, !is.na(longitud)) |>
+  mutate(estado = if_else(censurado, "Censurado (en el umbral)", "Detectado"))
+
+g1 <- ggplot(dfig, aes(longitud, valor)) +
+  geom_point(aes(shape = estado, colour = estado), size = 1.8) +
+  geom_smooth(data = filter(dfig, !censurado), method = "lm", formula = y ~ x,
+              se = FALSE, colour = "grey30", linewidth = 0.5, linetype = 2) +
+  scale_shape_manual(values = c(6, 16), name = NULL) +
+  scale_colour_manual(values = c("grey55", "#2c7fb8"), name = NULL) +
+  scale_y_log10() +
+  facet_wrap(~ simbolo, scales = "free_y") +
+  labs(x = "Longitud total (cm)", y = "mg/kg (escala log)",
+       title = paste0("Concentración frente a longitud, ", CAMPANIA),
+       subtitle = "Línea discontinua: tendencia solo en detectados (orientativa, no es el modelo censurado)") +
+  theme(legend.position = "bottom")
+ggsave(file.path(DIR_FIG, "F2_02_metales_longitud.png"), g1, width = 11, height = 7, dpi = 300)
+g1
+```
+
+# Notas
+
+-   **Peso y longitud** están muy correlacionados, por lo que no se meten juntos en el mismo modelo. Los dos pesos con error de decimales ya están corregidos en B0; la longitud de EGZ01 (46 cm) sigue anulada a la espera de confirmación.
+-   **Modelo marginal frente a modelo dentro de isla:** si el efecto desaparece al ajustar por isla, la asociación con el tamaño refleja sobre todo diferencias entre islas (edad o fenología de cada colonia).
+-   **Hg y Cr (plan v6):** mismo modelo censurado que el resto.
+
+```{r sesion}
+sessionInfo()
+```

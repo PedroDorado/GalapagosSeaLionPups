@@ -1,0 +1,195 @@
+---
+title: "Metales en pelo de *Zalophus wollebaeki* — B3. Asociaciones entre metales (dentro de colonia)"
+author: "Pedro Ignacio Dorado Díaz (Acho)"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    df-print: kable
+  docx:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objetivo
+
+Explorar si las concentraciones altas de un elemento se asocian con concentraciones altas de otro **entre crías de una misma colonia** (plan v4, B3; inferencia de nivel 1).
+
+-   **Entrada:** `salidas/datos/base_larga.rds` (B0). **Salidas:** `salidas/B3/tablas/` y `salidas/B3/figuras/`.
+
+Métodos:
+
+-   **Elementos:** los nueve con ≤ 80 % < LR en el conjunto principal: Zn, B, Cd, V, Hg, Cr, Al, As y Fe (36 pares). B5 usa ocho, sin Fe.
+-   **Principal: tau-b de Kendall por campaña, estratificado por colonia.** En cada colonia se calcula S (concordantes − discordantes) y los pares no empatados en cada variable; el tau es la suma de los S dividida por la raíz del producto de las sumas de pares no empatados. Con un único LR por elemento, un par de dos censurados es indeterminado y cuenta como empate; un censurado frente a un detectado es un par ordenado. Es la información de orden que hay, no una reconstrucción de rangos desconocidos.
+-   **p por permutación** de una variable dentro de cada colonia (9999). Presupone crías intercambiables dentro del evento; no elimina una posible dependencia dentro de él.
+-   **FDR:** 36 pares por campaña (BH).
+-   **Descriptivo:** tau agrupado por campaña, que mezcla diferencias entre colonias con covariación entre crías.
+-   **Sensibilidad (solo Hg y Cr):** sus pares con los «<» de Hg o Cr excluidos. No se extiende a otros elementos: restringir a detectados trunca la distribución y sesga el tau.
+-   **Coincidencia de «<»:** OR bruta (Fisher) y OR exacta condicional estratificada por evento (colonia × campaña). Es una asociación entre indicadores de no detección: no demuestra coacumulación y puede tener origen analítico, de muestreo o de concentraciones realmente bajas.
+
+# Configuración
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(stringr); library(purrr)
+  library(ggplot2); library(writexl); library(knitr)
+})
+source("funciones_censurados.R")
+
+METALES <- c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As", "Fe")
+METALES_HUECO <- c("Hg", "Cr")
+MIN_CENS_COOC <- 5
+B_PERM <- 9999
+
+DIR_DAT <- file.path("salidas", "datos")
+DIR_TAB <- file.path("salidas", "B3", "tablas")
+DIR_FIG <- file.path("salidas", "B3", "figuras")
+walk(c(DIR_TAB, DIR_FIG), dir.create, showWarnings = FALSE, recursive = TRUE)
+theme_set(theme_bw(base_size = 11))
+
+larga <- readRDS(file.path(DIR_DAT, "base_larga.rds"))
+comprobar_umbral_unico(larga |> filter(!is.na(valor)))
+base <- larga |> filter(principal, simbolo %in% METALES)
+
+# Comprobación de la lista de elementos (≤ 80 % < LR en el conjunto principal)
+pc <- larga |> filter(principal, !is.na(valor)) |> group_by(simbolo) |> summarise(pc = mean(censurado))
+stopifnot(setequal(METALES, pc$simbolo[pc$pc <= 0.80]))
+```
+
+# Correlaciones de Kendall
+
+```{r kendall}
+CAMPANIAS <- c("2014 (sep-oct)", "2024 (nov-dic)")
+par_datos <- function(dat, pr) {
+  a <- dat |> filter(simbolo == pr[1]) |> select(sample_id, colonia, valor_a = valor, cens_a = censurado)
+  b <- dat |> filter(simbolo == pr[2]) |> select(sample_id, valor_b = valor, cens_b = censurado)
+  inner_join(a, b, by = "sample_id") |> filter(!is.na(valor_a), !is.na(valor_b))
+}
+pares <- combn(METALES, 2, simplify = FALSE)
+
+kend <- map_dfr(CAMPANIAS, function(cj) {
+  dat <- base |> filter(campania == cj)
+  map_dfr(pares, function(pr) {
+    j <- par_datos(dat, pr)
+    ke <- kendall_estrat(j$valor_a, j$cens_a, j$valor_b, j$cens_b, j$colonia, B = B_PERM)
+    ka <- kendall_cens(j$valor_a, j$cens_a, j$valor_b, j$cens_b)
+    tibble(campania = cj, metal_1 = pr[1], metal_2 = pr[2], n = ke[["n"]],
+           tau = ke[["tau"]], p = ke[["p"]], tau_agrupado = ka[["tau"]], p_agrupado = ka[["p"]])
+  }) |> mutate(q_FDR = p.adjust(p, "BH"), q_agrupado = p.adjust(p_agrupado, "BH"))
+})
+stopifnot(all(table(kend$campania) == 36))
+
+kend_sens <- map_dfr(CAMPANIAS, function(cj) {
+  dat <- base |> filter(campania == cj)
+  map_dfr(Filter(function(pr) any(pr %in% METALES_HUECO), pares), function(pr) {
+    j <- par_datos(dat, pr)
+    if (pr[1] %in% METALES_HUECO) j <- j |> filter(!cens_a)
+    if (pr[2] %in% METALES_HUECO) j <- j |> filter(!cens_b)
+    ke <- kendall_estrat(j$valor_a, j$cens_a, j$valor_b, j$cens_b, j$colonia, B = B_PERM)
+    tibble(campania = cj, metal_1 = pr[1], metal_2 = pr[2], n = ke[["n"]], tau_sin_cens = ke[["tau"]], p_sin_cens = ke[["p"]])
+  })
+}) |> left_join(kend |> select(campania, metal_1, metal_2, tau, q_FDR), by = c("campania", "metal_1", "metal_2"))
+
+matriz_ancha <- function(k, col = "tau", q = "q_FDR") {
+  k |> mutate(txt = paste0(fmt_num(.data[[col]]), ifelse(.data[[q]] < 0.05, "*", ""))) |>
+    select(metal_1, metal_2, txt) |> pivot_wider(names_from = metal_2, values_from = txt)
+}
+write_xlsx(list(largo = kend, sensibilidad_HgCr = kend_sens,
+                estratificado_2014 = matriz_ancha(filter(kend, campania == CAMPANIAS[1])),
+                estratificado_2024 = matriz_ancha(filter(kend, campania == CAMPANIAS[2])),
+                agrupado_2014 = matriz_ancha(filter(kend, campania == CAMPANIAS[1]), "tau_agrupado", "q_agrupado"),
+                agrupado_2024 = matriz_ancha(filter(kend, campania == CAMPANIAS[2]), "tau_agrupado", "q_agrupado")),
+           file.path(DIR_TAB, "T3_01_kendall_metales.xlsx"))
+```
+
+```{r matrices}
+#| results: asis
+for (cj in CAMPANIAS) {
+  print(kable(matriz_ancha(filter(kend, campania == cj)), caption = paste0("Tau de Kendall dentro de colonia, ", cj, " (* q < 0,05)")))
+  cat("\n\n")
+}
+```
+
+## Asociaciones significativas
+
+```{r signif}
+kend |> filter(q_FDR < 0.05) |> arrange(campania, desc(abs(tau))) |>
+  transmute(Campaña = campania, Par = paste(metal_1, "–", metal_2), n, `tau dentro de colonia` = fmt_num(tau),
+            `p perm.` = fmt_p(p), q = fmt_p(q_FDR), `tau agrupado` = fmt_num(tau_agrupado)) |>
+  kable(caption = "Pares con q < 0,05 (tau estratificado por colonia)")
+kend_sens |> arrange(campania, metal_1) |>
+  transmute(Campaña = campania, Par = paste(metal_1, "–", metal_2), `tau con «<»` = fmt_num(tau), `q` = fmt_p(q_FDR),
+            `tau sin «<» de Hg/Cr` = fmt_num(tau_sin_cens), `p` = fmt_p(p_sin_cens), n) |>
+  kable(caption = "Sensibilidad: pares con Hg o Cr sin sus «<»")
+```
+
+```{r fig_heatmap, fig.width=12, fig.height=6}
+k24 <- filter(kend, campania == CAMPANIAS[2])
+M <- matrix(0, length(METALES), length(METALES), dimnames = list(METALES, METALES))
+for (i in seq_len(nrow(k24))) M[k24$metal_1[i], k24$metal_2[i]] <- M[k24$metal_2[i], k24$metal_1[i]] <- k24$tau[i]
+diag(M) <- 1
+orden <- METALES[hclust(as.dist(1 - M), method = "average")$order]
+hm <- bind_rows(kend, kend |> rename(metal_1 = metal_2, metal_2 = metal_1)) |>
+  mutate(metal_1 = factor(metal_1, levels = orden), metal_2 = factor(metal_2, levels = orden),
+         etiqueta = paste0(formatC(tau, format = "f", digits = 2), ifelse(q_FDR < 0.05, "*", "")))
+g1 <- ggplot(hm, aes(metal_1, metal_2, fill = tau)) + geom_tile(colour = "white") +
+  geom_text(aes(label = etiqueta), size = 2.8) +
+  scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac", midpoint = 0, limits = c(-1, 1), name = "tau") +
+  facet_wrap(~ campania, ncol = 2) + coord_equal() +
+  labs(x = NULL, y = NULL, title = "Tau de Kendall dentro de colonia (con censurados)", subtitle = "* q < 0,05; p por permutación dentro de colonia") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+ggsave(file.path(DIR_FIG, "F3_01_kendall_metales.png"), g1, width = 12, height = 6, dpi = 300)
+g1
+```
+
+# Coincidencia de «<» entre elementos
+
+```{r coocurrencia}
+cens_w <- base |> filter(!is.na(valor)) |> select(sample_id, colonia, campania, simbolo, censurado) |>
+  mutate(evento = paste(colonia, campania)) |>
+  pivot_wider(names_from = simbolo, values_from = censurado)
+con_cens <- METALES[map_lgl(METALES, ~ sum(cens_w[[.x]], na.rm = TRUE) >= MIN_CENS_COOC & sum(!cens_w[[.x]], na.rm = TRUE) >= MIN_CENS_COOC)]
+
+cooc <- map_dfr(combn(con_cens, 2, simplify = FALSE), function(pr) {
+  dd <- cens_w |> filter(!is.na(.data[[pr[1]]]), !is.na(.data[[pr[2]]]))
+  tab <- table(factor(dd[[pr[1]]], c(FALSE, TRUE)), factor(dd[[pr[2]]], c(FALSE, TRUE)))
+  ft <- fisher.test(tab)
+  t3 <- table(factor(dd[[pr[1]]], c(FALSE, TRUE)), factor(dd[[pr[2]]], c(FALSE, TRUE)), dd$evento)
+  keep <- apply(t3, 3, function(m) sum(m) >= 2 && all(rowSums(m) > 0) && all(colSums(m) > 0))
+  mh <- if (sum(keep) > 0) mantelhaen.test(t3[, , keep, drop = FALSE], exact = TRUE) else NULL
+  tibble(metal_1 = pr[1], metal_2 = pr[2], n = nrow(dd), ambos_cens = tab[2, 2],
+         esperados = round(sum(tab[2, ]) * sum(tab[, 2]) / sum(tab), 1),
+         OR_bruta = unname(ft$estimate), ic_inf = ft$conf.int[1], ic_sup = ft$conf.int[2], p_bruta = ft$p.value,
+         OR_estrat = if (is.null(mh)) NA else unname(mh$estimate), ic_inf_estrat = if (is.null(mh)) NA else mh$conf.int[1],
+         ic_sup_estrat = if (is.null(mh)) NA else mh$conf.int[2], p_estrat = if (is.null(mh)) NA else mh$p.value,
+         eventos_informativos = sum(keep))
+}) |> mutate(q_estrat = p.adjust(p_estrat, "BH"))
+write_xlsx(cooc, file.path(DIR_TAB, "T3_02_coincidencia_censura.xlsx"))
+cooc |> arrange(p_estrat) |>
+  transmute(Par = paste(metal_1, "–", metal_2), `Ambos «<»` = ambos_cens, Esperados = esperados,
+            `OR bruta (IC 95 %)` = fmt_ic(OR_bruta, ic_inf, ic_sup), `OR estratificada exacta (IC 95 %)` = fmt_ic(OR_estrat, ic_inf_estrat, ic_sup_estrat),
+            p = fmt_p(p_estrat), q = fmt_p(q_estrat)) |>
+  kable(caption = "Coincidencia de «<» (150 crías): bruta y estratificada por evento")
+```
+
+```{r guardar}
+saveRDS(list(kend = kend, kend_sens = kend_sens, cooc = cooc, orden = orden), file.path("salidas", "B3", "b3_objetos.rds"))
+```
+
+# Notas
+
+-   **Contaminación externa:** las asociaciones de Al, Fe, V y As pueden reflejar material adherido al pelo y no exposición interna; se interpretan junto con la respuesta sobre el lavado.
+-   **Hg–Cr:** la coincidencia de «<» persiste dentro de evento. Junto con El Malecón 2014 es una señal de calidad analítica de interpretación incierta.
+
+```{r sesion}
+sessionInfo()
+```

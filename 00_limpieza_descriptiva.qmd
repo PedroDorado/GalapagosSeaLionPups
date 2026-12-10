@@ -1,0 +1,699 @@
+---
+title: "Metales en pelo de *Zalophus wollebaeki* — B0. Limpieza y descriptiva con datos censurados"
+author: "Pedro Ignacio Dorado Díaz (Acho)"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+    df-print: kable
+  docx:
+    toc: true
+    number-sections: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Objetivo
+
+Preparar la base para el análisis y obtener la descriptiva de los 15 elementos con métodos para datos censurados por la izquierda (resultados «< umbral»), sin sustituir los censurados por 0, LOD/2 ni el propio límite.
+
+-   **Entrada:** `Base_limpia.xlsx` y `Coordenadas_metales_Zw.csv` (coordenadas de las colonias), en el mismo directorio que este qmd, sin modificar.
+-   **Salidas:** `salidas/datos/` (base de análisis, compartida por todos los bloques) y `salidas/B0/` → `tablas/`, `figuras/`.
+
+Plan de bloques (un qmd por bloque, todos leen `salidas/datos/base_analisis.rds`):
+
+| Bloque | Contenido |
+|----|----|
+| B0 | Limpieza, diseño muestral, censura y descriptiva (incluye frecuencia de detección de Co, Mn, Mo, Ni y Pb) |
+| B1 | Concentraciones por isla en 2024 (nov-dic), ajustadas por peso o longitud y sexo |
+| B2 | Relación de los metales con el tamaño de la cría (2024) |
+| B3 | Asociaciones entre metales |
+| B4 | Comparación 2014–2024 (colonias repetidas e islas con ambos años) |
+| B5 | Multivariante: HJ-biplot, PERMANOVA y biplot canónico (2024) |
+| 06 | Informe de resultados en inglés para el manuscrito |
+
+**Decisiones tras las respuestas de los autores (14/11/2026):**
+
+-   Muestra 108 (SCZ04_E24.2 duplicada): error, se elimina.
+-   Pesos de PMZ01_E24.2 y PUZ07_E24.2: error de decimales; se corrigen a 5,91 y 8,01 kg.
+-   2023 (El Malecón): juveniles; fuera del análisis principal.
+-   2015 (Punta Pitt) y 2024 mar-abr (Genovesa): muestras oportunistas; fuera del análisis principal.
+-   **Conjunto principal:** crías de 2014 (sep-oct) y de 2024 (nov-dic).
+-   Todas las muestras se analizaron juntas, el mismo día, con la misma masa de pelo y la misma técnica (ICP-MS, EPA 6020B; digestión EPA 3051). No hay efecto de lote entre años.
+-   Los umbrales «<» se tratan como límites de reporte (LR; probablemente LOQ). Los valores se usan tal como fueron reportados, sin revisión del laboratorio, también en Cr y Hg.
+
+Métodos:
+
+| Método | Qué aporta | Cuándo se usa |
+|------------------------|------------------------|------------------------|
+| Kaplan–Meier (KM) sobre datos invertidos | Percentiles; solo son estimables los que quedan por encima de la proporción censurada | Siempre (los no estimables se muestran como «< LR») |
+| Frecuencia de detección y rango de detectados | — | Siempre |
+
+**Plan v4 (15/11/2026):** se retiran ROS y MLE. En estos datos ROS imputa valores por encima del LR en Hg, Cr, Al y V (la cola inferior no es lognormal) y la media MLE de Cr es absurda. La razón es propia de estos datos, no de ROS en general.
+
+**Plan v6 (18/11/2026, tras la reunión con los autores):**
+
+-   **D1.** Hg y Cr: los «<LR» se tratan como censurados en el menor valor cuantificado (Hg < 0,93; Cr < 9,9 mg/kg), con un umbral único por metal para las dos campañas. No hay ningún valor reportado entre el LR (0,05 y 0,1) y esos mínimos, así que ningún detectado cambia. Desaparece el análisis en dos partes.
+-   **D2.** Se anulan el Zn de la muestra 12 y el B de la muestra 119 (motivo en métodos); sin sensibilidades con esos valores.
+-   **D2b.** Cribado: «<LR» en metales con ≥ 85 % de detección en la campaña y mínimo detectado de su colonia ≥ 10 veces el LR. Solo cumplen 12 (Zn) y 119 (B).
+-   **D4.** Sexo de 2014 (66 de 77 crías): análisis ajustado por sexo como complemento del principal sin ajuste.
+
+**Decisiones D3–D6 (plan v4, se mantienen salvo lo indicado arriba):**
+
+-   **D3–D4.** Muestras 12 y 119, sospechosas de un problema de calidad (pendiente de QA/QC). En el análisis principal, el Zn < 0,1 de la 12 y el B < 5 de la 119 pasan a NA, por no interpretables. Se conservan en `valor_orig`/`censurado_orig` para dos sensibilidades: (a) exclusión completa de ambas muestras; (b) los dos valores como censurados.
+-   **D5.** Los B < 5 de Fernandina 2014 se mantienen como censurados: plausibles en la colonia con el B más bajo.
+-   **D6.** El sexo de 2014 figura en 66 de 77 crías, aunque los autores dijeron que no había datos: solo se usa en sensibilidad.
+
+# Configuración
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(tidyr)
+  library(stringr)
+  library(purrr)
+  library(ggplot2)
+  library(survival)
+  library(writexl)
+  library(knitr)
+})
+
+# --- Parámetros (revisar cuando lleguen las respuestas de Walter / laboratorio) ---
+FICHERO_BASE <- "Base_limpia.xlsx"
+
+# Fila duplicada SCZ04_E24.2 (Sample ID 108, sin sexo ni peso). TRUE = se excluye.
+EXCLUIR_DUPLICADO <- TRUE
+SAMPLE_ID_DUPLICADO <- 108
+
+FICHERO_COORD <- "Coordenadas_metales_Zw.csv"
+
+# Correcciones confirmadas por los autores (error de decimales en el peso)
+CORRECCIONES_PESO <- tibble::tribble(
+  ~id_lab,        ~peso_original, ~peso_corregido,
+  "PMZ01_E24.2",  59.1,           5.91,
+  "PUZ07_E24.2",  80.1,           8.01
+)
+
+# Control: pesos incompatibles con la longitud (> 40 kg con < 100 cm) que queden → NA.
+ANULAR_PESOS_IMPLAUSIBLES <- TRUE
+# Longitudes incompatibles con el peso (< 55 cm con >= 5 kg) → NA.
+ANULAR_LONGITUDES_IMPLAUSIBLES <- TRUE
+# Índice peso/longitud^3 (kg/m^3): se listan para revisión los valores fuera de
+# [Q1 - 3·RIC, Q3 + 3·RIC] en escala log (sin modificar nada).
+K_RIC <- 3
+
+# Conjunto principal: campañas sistemáticas de crías. 2023 (juveniles), 2015 y
+# 2024 mar-abr (oportunistas) quedan fuera; se mantienen en las tablas por campaña.
+CAMPANIAS_PRINCIPALES <- c("2014 (sep-oct)", "2024 (nov-dic)")
+
+# D3–D4 (plan v4): valores «<» no interpretables en muestras sospechosas → NA en el
+# análisis principal. Se conservan en valor_orig / censurado_orig.
+VALORES_ANULADOS <- tibble::tribble(
+  ~sample_id, ~simbolo, ~motivo,
+  12,  "Zn", "Zn < 0,1 cuando el resto de muestras está entre 114 y 1330 mg/kg",
+  119, "B",  "B < 5 cuando el B detectado en Barrington 2024 está entre 61 y 253 mg/kg"
+)
+MUESTRAS_SOSPECHOSAS <- c(12, 119)
+
+# D1 (plan v6): umbral de censura de Hg y Cr = menor valor cuantificado
+LR_ANALISIS <- c(Hg = 0.93, Cr = 9.9)
+
+# Corte orientativo de censura para análisis cuantitativos
+CORTE_CENSURA <- 0.80
+MIN_DETECTADOS <- 3
+
+# --- Carpetas de salida ---
+DIR_OUT <- "salidas"
+DIR_DAT <- file.path(DIR_OUT, "datos")          # compartida por todos los bloques
+DIR_TAB <- file.path(DIR_OUT, "B0", "tablas")
+DIR_FIG <- file.path(DIR_OUT, "B0", "figuras")
+walk(c(DIR_DAT, DIR_TAB, DIR_FIG), dir.create, showWarnings = FALSE, recursive = TRUE)
+
+theme_set(theme_bw(base_size = 11))
+```
+
+# Lectura
+
+Las columnas de metales se leen como texto para conservar el símbolo «<».
+
+```{r lectura}
+cabecera <- names(read_excel(FICHERO_BASE, n_max = 0))
+es_metal <- str_detect(cabecera, "\\(mg/kg\\)")
+tipos <- ifelse(es_metal, "text", "guess")
+
+# La base trae "NA" escrito como texto en las celdas vacías
+bruta <- read_excel(FICHERO_BASE, col_types = tipos, na = c("", "NA", "NaN"))
+
+metales_info <- tibble(
+  columna = cabecera[es_metal],
+  nombre_en = str_trim(str_remove(columna, "\\(mg/kg\\)"))
+) |>
+  mutate(
+    simbolo = recode(nombre_en,
+      Aluminum = "Al", Arsenic = "As", Boron = "B", Cadmium = "Cd", Cobalt = "Co",
+      Copper = "Cu", Chromium = "Cr", Iron = "Fe", Manganese = "Mn", Mercury = "Hg",
+      Molybdenum = "Mo", Nickel = "Ni", Lead = "Pb", Vanadium = "V", Zinc = "Zn"),
+    nombre = recode(nombre_en,
+      Aluminum = "Aluminio", Arsenic = "Arsénico", Boron = "Boro", Cadmium = "Cadmio",
+      Cobalt = "Cobalto", Copper = "Cobre", Chromium = "Cromo", Iron = "Hierro",
+      Manganese = "Manganeso", Mercury = "Mercurio", Molybdenum = "Molibdeno",
+      Nickel = "Níquel", Lead = "Plomo", Vanadium = "Vanadio", Zinc = "Zinc")
+  )
+
+cat("Muestras:", nrow(bruta), "| Variables:", ncol(bruta), "| Metales:", nrow(metales_info), "\n")
+```
+
+# Limpieza
+
+## Variables de diseño
+
+```{r diseno}
+base <- bruta |>
+  rename(
+    sample_id = `Sample ID`, original_id = `Original ID`, id_lab = ID,
+    fecha = Date, expedicion = Expedition, biorregion = Bioregion, isla = Island,
+    colonia = Rookery, sexo = Sex, edad = `Age category`,
+    peso = `Corrected weight (kg)`, longitud = `Total Length (cm)`,
+    perimetro = `Axillary Girth (cm)`
+  ) |>
+  mutate(
+    fecha = as.Date(fecha),
+    anio = as.integer(format(fecha, "%Y")),
+    mes = as.integer(format(fecha, "%m")),
+    campania = case_when(
+      anio == 2014 ~ "2014 (sep-oct)",
+      anio == 2015 ~ "2015 (oct)",
+      anio == 2023 ~ "2023 (ago-sep)",
+      anio == 2024 & mes <= 6 ~ "2024 (mar-abr)",
+      anio == 2024 & mes >= 7 ~ "2024 (nov-dic)"
+    ),
+    campania = factor(campania, levels = c("2014 (sep-oct)", "2015 (oct)", "2023 (ago-sep)",
+                                           "2024 (mar-abr)", "2024 (nov-dic)")),
+    sexo = recode(sexo, Male = "Macho", Female = "Hembra"),
+    biorregion = str_to_title(biorregion)
+  )
+stopifnot(!any(is.na(base$campania)))
+```
+
+## Valores censurados
+
+Cada metal se separa en valor numérico y un indicador de censura. Se comprueba que no hay «>» y que cada metal tiene un único umbral de censura.
+
+```{r censura}
+larga <- base |>
+  select(sample_id, all_of(metales_info$columna)) |>
+  pivot_longer(-sample_id, names_to = "columna", values_to = "bruto") |>
+  left_join(metales_info, by = "columna") |>
+  mutate(
+    bruto = str_squish(bruto),
+    mayor = str_detect(bruto, "^>"),
+    censurado = str_detect(bruto, "^<"),
+    valor = as.numeric(str_replace(str_remove(bruto, "^[<>]\\s*"), ",", "."))
+  )
+
+stopifnot(!any(larga$mayor, na.rm = TRUE))
+if (any(is.na(larga$valor) & !is.na(larga$bruto))) stop("Valores no numéricos en metales")
+
+umbrales <- larga |>
+  filter(censurado) |>
+  group_by(simbolo) |>
+  summarise(n_umbrales = n_distinct(valor), umbral = paste(sort(unique(valor)), collapse = "; "),
+            .groups = "drop")
+if (any(umbrales$n_umbrales > 1)) warning("Algún metal tiene varios umbrales: KM sigue siendo válido, pero revisar")
+
+# Detectados por debajo del umbral (incoherencia de laboratorio)
+det_bajo_umbral <- larga |>
+  left_join(umbrales |> mutate(umbral = as.numeric(umbral)) |> select(simbolo, umbral), by = "simbolo") |>
+  filter(!censurado, !is.na(umbral), valor < umbral)
+```
+
+## Incidencias
+
+```{r incidencias}
+incid <- list()
+
+# 1. Duplicados de código de laboratorio
+dups <- base |> filter(!is.na(id_lab)) |> add_count(id_lab) |> filter(n > 1)
+if (nrow(dups) > 0) incid$dup <- dups |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = "Código de laboratorio duplicado (valores distintos)",
+            accion = if_else(EXCLUIR_DUPLICADO & sample_id == SAMPLE_ID_DUPLICADO,
+                             "Eliminada (error confirmado por los autores)", "Se mantiene"))
+
+# 2. Códigos originales reutilizados entre campañas
+reus <- base |> filter(!is.na(original_id)) |>
+  group_by(original_id) |> filter(n_distinct(campania) > 1) |> ungroup()
+if (nrow(reus) > 0) incid$reus <- reus |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = paste0("Código original ", original_id, " usado en varias campañas"),
+            accion = "Animales distintos (confirmado por los autores)")
+
+# 3. Pesos: correcciones confirmadas y control de implausibles restantes
+corr <- base |> inner_join(CORRECCIONES_PESO, by = "id_lab")
+stopifnot(nrow(corr) == nrow(CORRECCIONES_PESO), all(abs(corr$peso - corr$peso_original) < 1e-6))
+incid$peso_corr <- corr |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = sprintf("Peso %.1f kg con longitud %.0f cm", peso, longitud),
+            accion = sprintf("Corregido a %.2f kg (error de decimales confirmado por los autores)", peso_corregido))
+base <- base |>
+  left_join(CORRECCIONES_PESO |> select(id_lab, peso_corregido), by = "id_lab") |>
+  mutate(peso = coalesce(peso_corregido, peso)) |> select(-peso_corregido)
+
+implaus <- base |> filter(!is.na(peso), !is.na(longitud), peso > 40, longitud < 100)
+if (nrow(implaus) > 0) incid$peso <- implaus |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = sprintf("Peso %.1f kg con longitud %.0f cm", peso, longitud),
+            accion = if_else(ANULAR_PESOS_IMPLAUSIBLES, "Peso → NA", "Se mantiene"))
+
+implaus_l <- base |> filter(!is.na(peso), !is.na(longitud), longitud < 55, peso >= 5)
+if (nrow(implaus_l) > 0) incid$longitud <- implaus_l |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = sprintf("Longitud %.0f cm con peso %.1f kg", longitud, peso),
+            accion = if_else(ANULAR_LONGITUDES_IMPLAUSIBLES, "Longitud → NA (pendiente de confirmar con los autores)", "Se mantiene"))
+
+# Índice de condición peso/longitud^3 extremo (solo crías del conjunto con morfometría)
+k_ind <- base |> filter(!is.na(peso), !is.na(longitud), anio != 2023) |>
+  mutate(K = peso / (longitud / 100)^3, lK = log(K))
+lims <- quantile(k_ind$lK, c(.25, .75)) + c(-1, 1) * K_RIC * IQR(k_ind$lK)
+k_ext <- k_ind |> filter(lK < lims[1] | lK > lims[2],
+                         !sample_id %in% c(implaus$sample_id, implaus_l$sample_id))
+if (nrow(k_ext) > 0) incid$K <- k_ext |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = sprintf("Índice peso/longitud³ extremo (%.0f kg/m³): %.1f kg, %.0f cm", K, peso, longitud),
+            accion = "Se mantiene; revisar")
+
+# 4. Campañas fuera del conjunto principal
+fuera <- base |> filter(!campania %in% CAMPANIAS_PRINCIPALES)
+if (nrow(fuera) > 0) incid$fuera <- fuera |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = case_when(anio == 2023 ~ sprintf("Juvenil (longitud %s cm, peso %s kg)", longitud,
+                                                          ifelse(is.na(peso), "NA", peso)),
+                                   TRUE ~ "Muestra oportunista"),
+            accion = "Fuera del conjunto principal (confirmado por los autores)")
+
+# 5. Sexo ausente
+sx <- base |> filter(is.na(sexo))
+if (nrow(sx) > 0) incid$sexo <- sx |>
+  transmute(sample_id, id_lab, campania, isla, incidencia = "Sexo no registrado", accion = "Se mantiene")
+
+# 6. Hueco entre el umbral y el menor detectado (distribución no continua).
+#    Se marca si el menor detectado supera RATIO_HUECO veces el umbral.
+RATIO_HUECO <- 5
+huecos <- larga |>
+  group_by(simbolo) |>
+  summarise(n_cens = sum(censurado), n_det = sum(!censurado),
+            umbral = if (any(censurado)) max(valor[censurado]) else NA_real_,
+            min_det = if (any(!censurado)) min(valor[!censurado]) else NA_real_, .groups = "drop") |>
+  mutate(ratio = min_det / umbral) |>
+  filter(!is.na(ratio), ratio > RATIO_HUECO, n_det >= 5, n_cens >= 3)
+if (nrow(huecos) > 0) incid$hueco <- huecos |>
+  transmute(sample_id = NA_real_, id_lab = NA_character_, campania = NA, isla = NA_character_,
+            incidencia = sprintf("%s: %d censurados (<%s) y %d detectados; ningún valor entre %s y %s (%.0f veces el umbral)",
+                                 simbolo, n_cens, umbral, n_det, umbral, min_det, ratio),
+            accion = if_else(simbolo %in% names(LR_ANALISIS),
+                             sprintf("Censura en el menor cuantificado: <%s (D1, plan v6)", LR_ANALISIS[simbolo]),
+                             "Se usan tal como fueron reportados"))
+
+# 7. Censurados aislados muy por debajo de todos los detectados (posible fallo analítico)
+aislados <- larga |>
+  group_by(simbolo) |>
+  filter(sum(censurado) %in% 1:2, any(!censurado)) |>
+  mutate(min_det = min(valor[!censurado])) |>
+  filter(censurado, min_det / valor > 100) |> ungroup() |>
+  left_join(base |> select(sample_id, id_lab, campania, isla), by = "sample_id")
+if (nrow(aislados) > 0) incid$aislados <- aislados |>
+  transmute(sample_id, id_lab, campania, isla,
+            incidencia = sprintf("%s <%s, cuando el resto de muestras está entre %s y %s",
+                                 simbolo, valor, min_det, max(larga$valor[larga$simbolo == simbolo])),
+            accion = if_else(paste(sample_id, simbolo) %in% paste(VALORES_ANULADOS$sample_id, VALORES_ANULADOS$simbolo),
+                             "→ NA (anulado; motivo en métodos, plan v6)",
+                             "Se mantiene como censurado"))
+
+# 8. Plan v4: muestras sospechosas, sexo de 2014 y dudas pendientes con los autores
+info <- base |> select(sample_id, id_lab, campania, isla, colonia, fecha, sexo, longitud, peso)
+incid$v4 <- bind_rows(
+  info |> filter(sample_id == 119) |>
+    transmute(sample_id, id_lab, campania, isla,
+              incidencia = "B < 5 en Barrington 2024 (detectados 61–253 mg/kg); solo Zn y Cr detectados de los ocho elementos analizables",
+              accion = "B → NA (anulado, plan v6)"),
+  info |> filter(sample_id == 12) |>
+    transmute(sample_id, id_lab, campania, isla,
+              incidencia = "Muestra casi vacía: solo B, Cd y Cr detectados de los ocho elementos analizables",
+              accion = "Zn → NA (anulado, plan v6)"),
+  tibble(sample_id = NA_real_, id_lab = NA_character_, campania = "2014 (sep-oct)", isla = NA_character_,
+         incidencia = sprintf("Sexo registrado en %d de %d crías de 2014, aunque los autores respondieron que no había datos",
+                              sum(!is.na(info$sexo[info$campania == "2014 (sep-oct)"])), sum(info$campania == "2014 (sep-oct)")),
+         accion = "Análisis complementario ajustado por sexo (plan v6)"),
+  info |> filter(colonia == "El Malecón", campania == "2014 (sep-oct)") |> slice(1) |>
+    transmute(sample_id = NA_real_, id_lab = NA_character_, campania, isla,
+              incidencia = "El Malecón 2014: 9 de 10 Hg < LR y códigos «SCJ», distintos del resto",
+              accion = "Se mantiene (Hg censurado en <0,93, D1)"),
+  info |> filter(sample_id == 39) |>
+    transmute(sample_id, id_lab, campania, isla,
+              incidencia = sprintf("Pinta con fecha %s, la de Cabo Douglas; el resto de Pinta es del 15/10/2014", format(fecha, "%d/%m/%Y")),
+              accion = "Se mantiene; preguntar a los autores"),
+  tibble(sample_id = 105, id_lab = NA_character_, campania = "2024 (nov-dic)", isla = NA_character_,
+         incidencia = "Par 105/108: si son dos análisis del mismo pelo, la repetibilidad es mala (V ×2,5; Cd ×2; B y Al ×1,6)",
+         accion = "Se conserva la 105; preguntar a los autores")
+)
+
+incidencias <-bind_rows(incid) |> mutate(campania = as.character(campania))
+write_xlsx(incidencias, file.path(DIR_TAB, "T00_incidencias.xlsx"))
+kable(incidencias, caption = "Incidencias detectadas en la base")
+```
+
+```{r aplicar_limpieza}
+base <- base |>
+  mutate(
+    excluida = EXCLUIR_DUPLICADO & sample_id == SAMPLE_ID_DUPLICADO,
+    anular_l = ANULAR_LONGITUDES_IMPLAUSIBLES & !is.na(peso) & !is.na(longitud) &
+      longitud < 55 & peso >= 5,
+    peso = if_else(ANULAR_PESOS_IMPLAUSIBLES & !is.na(peso) & !is.na(longitud) &
+                     peso > 40 & longitud < 100, NA_real_, peso),
+    longitud = if_else(anular_l, NA_real_, longitud),
+    principal = !excluida & campania %in% CAMPANIAS_PRINCIPALES
+  )
+
+# Coordenadas de las colonias (el CSV original viene en Windows-1252)
+lineas <- readLines(FICHERO_COORD, warn = FALSE)
+if (!all(validUTF8(lineas))) lineas <- iconv(lineas, "WINDOWS-1252", "UTF-8")
+coord <- read.csv(text = lineas, check.names = FALSE) |>
+  transmute(colonia = str_squish(Rookery), lat = as.numeric(Lat), lon = as.numeric(Long)) |>
+  mutate(colonia = recode(colonia, "Cabo Hamond" = "Cabo Hammond", "Plazas Sur" = "Plaza Sur")) |>
+  distinct()
+stopifnot(!anyDuplicated(coord$colonia))
+base <- base |> mutate(colonia = str_squish(colonia)) |> left_join(coord, by = "colonia")
+sin_coord <- base |> filter(is.na(lat)) |> distinct(colonia)
+if (nrow(sin_coord) > 0) stop("Colonias sin coordenadas: ", paste(sin_coord$colonia, collapse = ", "))
+
+larga <- larga |>
+  left_join(base |> select(sample_id, excluida, principal, campania, anio, biorregion, isla,
+                           colonia, lat, lon, sexo, peso, longitud), by = "sample_id") |>
+  filter(!excluida) |>
+  mutate(valor_orig = valor, censurado_orig = censurado,
+         anulado = paste(sample_id, simbolo) %in% paste(VALORES_ANULADOS$sample_id, VALORES_ANULADOS$simbolo),
+         valor = if_else(anulado, NA_real_, valor),
+         censurado = if_else(anulado, FALSE, censurado),
+         sospechosa = sample_id %in% MUESTRAS_SOSPECHOSAS,
+         evento = paste(colonia, campania))
+stopifnot(sum(larga$anulado) == nrow(VALORES_ANULADOS),
+          all(larga$censurado_orig[larga$anulado]))
+
+# D1 (plan v6): Hg y Cr censurados en el menor valor cuantificado
+for (m in names(LR_ANALISIS)) {
+  stopifnot(min(larga$valor[larga$simbolo == m & !larga$censurado], na.rm = TRUE) >= LR_ANALISIS[[m]])
+}
+larga <- larga |>
+  mutate(valor = if_else(censurado & simbolo %in% names(LR_ANALISIS), unname(LR_ANALISIS[simbolo]), valor))
+larga |> filter(simbolo %in% names(LR_ANALISIS), censurado) |> count(simbolo, valor_orig, valor) |>
+  kable(caption = "D1: umbral de censura de Hg y Cr (LR del laboratorio → menor valor cuantificado)")
+
+# Base de análisis en ancho: valor + indicador de censura por metal
+ancha <- larga |>
+  select(sample_id, simbolo, valor, censurado) |>
+  pivot_wider(names_from = simbolo, values_from = c(valor, censurado), names_glue = "{simbolo}_{.value}")
+base_analisis <- base |> filter(!excluida) |>
+  select(sample_id, original_id, id_lab, fecha, anio, campania, expedicion, biorregion, isla, colonia,
+         lat, lon, sexo, edad, peso, longitud, perimetro, principal) |>
+  mutate(sospechosa = sample_id %in% MUESTRAS_SOSPECHOSAS, evento = paste(colonia, campania)) |>
+  left_join(ancha, by = "sample_id")
+
+saveRDS(base_analisis, file.path(DIR_DAT, "base_analisis.rds"))
+saveRDS(larga, file.path(DIR_DAT, "base_larga.rds"))
+write_xlsx(list(ancha = base_analisis, larga = larga |> select(-columna, -mayor)),
+           file.path(DIR_DAT, "base_analisis.xlsx"))
+
+cat("Muestras analizables:", nrow(base_analisis),
+    "| Conjunto principal:", sum(base_analisis$principal), "\n")
+```
+
+# Diseño muestral
+
+```{r tablas_diseno}
+t_isla <- base_analisis |> count(biorregion, isla, campania) |> arrange(campania) |>
+  pivot_wider(names_from = campania, values_from = n, values_fill = 0) |>
+  arrange(biorregion, isla)
+t_colonia <- base_analisis |> count(isla, colonia, campania) |> arrange(campania) |>
+  pivot_wider(names_from = campania, values_from = n, values_fill = 0) |>
+  arrange(isla, colonia)
+t_sexo <- base_analisis |> count(campania, sexo) |>
+  pivot_wider(names_from = sexo, values_from = n, values_fill = 0)
+t_morfo <- base_analisis |> group_by(campania, isla) |>
+  summarise(n = n(), n_peso = sum(!is.na(peso)), peso_mediana = median(peso, na.rm = TRUE),
+            n_longitud = sum(!is.na(longitud)), longitud_mediana = median(longitud, na.rm = TRUE),
+            .groups = "drop") |>
+  mutate(across(where(is.double), ~ round(.x, 1)))
+
+write_xlsx(list(isla_campania = t_isla, colonia_campania = t_colonia,
+                sexo_campania = t_sexo, morfometria = t_morfo),
+           file.path(DIR_TAB, "T01_diseno_muestral.xlsx"))
+
+kable(t_isla, caption = "Muestras por isla y campaña")
+kable(t_colonia, caption = "Muestras por colonia y campaña")
+kable(t_sexo, caption = "Sexo por campaña")
+kable(t_morfo, caption = "Morfometría disponible (mediana) por campaña e isla")
+```
+
+# Censura por metal
+
+```{r tabla_censura}
+t_cens <- larga |>
+  group_by(simbolo, nombre) |>
+  summarise(n = n(), n_cens = sum(censurado), pct_cens_total = 100 * mean(censurado), .groups = "drop") |>
+  left_join(umbrales |> select(simbolo, umbral), by = "simbolo") |>
+  left_join(
+    larga |> group_by(simbolo, campania) |>
+      summarise(p = round(100 * mean(censurado), 1), .groups = "drop") |> arrange(campania) |>
+      pivot_wider(names_from = campania, values_from = p, names_prefix = "% cens "),
+    by = "simbolo") |>
+  arrange(pct_cens_total) |>
+  mutate(pct_cens_total = round(pct_cens_total, 1))
+
+write_xlsx(t_cens, file.path(DIR_TAB, "T02_censura_por_metal.xlsx"))
+kable(t_cens, caption = "Proporción de censurados por metal (total y por campaña)")
+```
+
+# Descriptiva con métodos para censurados
+
+## Funciones
+
+`km_percentiles()` está en `funciones_censurados.R`.
+
+```{r funciones}
+source("funciones_censurados.R")
+
+fmt <- function(v, d = 2) ifelse(is.na(v), NA_character_, formatC(v, format = "f", digits = d))
+
+# Descriptiva sin sustitución: detección, percentiles KM y rango de detectados.
+describir <- function(x, cens) {
+  ok <- !is.na(x); x <- x[ok]; cens <- cens[ok]
+  n <- length(x); n_det <- sum(!cens); pc <- mean(cens)
+  um <- if (any(cens)) max(x[cens]) else NA
+  km <- if (n_det > 0) km_percentiles(x, cens) else c(NA, NA, NA)
+  tibble(
+    n = n, n_detectados = n_det, pct_censura = round(100 * pc, 1), umbral = um,
+    min_det = if (n_det) min(x[!cens]) else NA, max_det = if (n_det) max(x[!cens]) else NA,
+    KM_P25 = km[[1]], KM_mediana = km[[2]], KM_P75 = km[[3]],
+    ratio_hueco = if (n_det && any(cens)) min(x[!cens]) / um else NA,
+    metodo = case_when(pc == 0 ~ "Empírico (sin censura)",
+                       pc <= CORTE_CENSURA ~ "KM",
+                       TRUE ~ "Solo frecuencia de detección")
+  )
+}
+
+# Marca de separación marcada entre el LR y el menor detectado
+marcar_hueco <- function(d) {
+  d |> mutate(metodo = if_else(simbolo %in% huecos$simbolo & !str_detect(metodo, "^Solo"),
+                               paste0(metodo, " — separación marcada LR/menor detectado"), metodo))
+}
+
+# Presentación: percentiles KM no estimables como "< LR"
+presentar <- function(d) {
+  d |> mutate(
+    across(c(KM_P25, KM_mediana, KM_P75),
+           ~ ifelse(is.na(.x) & !is.na(umbral), paste0("<", umbral), fmt(.x))),
+    across(c(min_det, max_det), ~ fmt(.x))
+  )
+}
+```
+
+## Validación rápida de KM (simulación)
+
+```{r validacion}
+set.seed(2026)
+sim <- replicate(500, {
+  x <- rlnorm(80, meanlog = 0, sdlog = 1)
+  dl <- quantile(x, 0.4)
+  cens <- x < dl; xo <- ifelse(cens, dl, x)
+  km_percentiles(xo, cens)[2:3]
+})
+kable(tibble(estadistico = c("Mediana KM", "P75 KM"), media_simulada = round(rowMeans(sim), 3),
+             valor_teorico = round(qlnorm(c(.5, .75)), 3)),
+      caption = "Simulación (500 réplicas, n = 80, 40 % censura): media de las estimaciones")
+```
+
+## Tabla global (conjunto principal)
+
+```{r desc_global}
+desc_global <- larga |> filter(principal) |>
+  group_by(simbolo, nombre) |>
+  group_modify(~ describir(.x$valor, .x$censurado)) |>
+  ungroup() |> arrange(pct_censura) |> marcar_hueco()
+
+write_xlsx(list(numerico = desc_global, presentacion = presentar(desc_global)),
+           file.path(DIR_TAB, "T03_descriptiva_global.xlsx"))
+
+presentar(desc_global) |>
+  select(simbolo, n, pct_censura, umbral, KM_mediana, KM_P25, KM_P75, min_det, max_det, metodo) |>
+  kable(caption = "Descriptiva global (mg/kg). Conjunto principal: crías de 2014 (sep-oct) y 2024 (nov-dic)")
+```
+
+## Por campaña
+
+```{r desc_campania}
+desc_campania <- larga |>
+  filter(!excluida) |>
+  group_by(simbolo, nombre, campania) |>
+  group_modify(~ describir(.x$valor, .x$censurado)) |>
+  ungroup() |> marcar_hueco()
+
+write_xlsx(list(numerico = desc_campania, presentacion = presentar(desc_campania)),
+           file.path(DIR_TAB, "T04_descriptiva_por_campania.xlsx"))
+
+metales_buenos <- desc_global |> filter(pct_censura <= 100 * CORTE_CENSURA) |> pull(simbolo)
+
+presentar(desc_campania) |>
+  filter(simbolo %in% metales_buenos, campania %in% c("2014 (sep-oct)", "2024 (nov-dic)")) |>
+  select(simbolo, campania, n, pct_censura, KM_mediana, KM_P25, KM_P75) |>
+  kable(caption = "Metales con censura ≤ 80 %: 2014 frente a 2024 (nov-dic). Comparación descriptiva, sin ajustar por isla")
+```
+
+## Por isla (2014 y 2024)
+
+```{r desc_isla}
+desc_isla <- larga |>
+  filter(principal) |>
+  group_by(simbolo, nombre, campania, isla) |>
+  group_modify(~ describir(.x$valor, .x$censurado)) |>
+  ungroup()
+
+write_xlsx(list(numerico = desc_isla, presentacion = presentar(desc_isla)),
+           file.path(DIR_TAB, "T05_descriptiva_isla.xlsx"))
+
+presentar(desc_isla) |>
+  filter(simbolo %in% metales_buenos) |>
+  select(simbolo, campania, isla, n, pct_censura, KM_mediana, KM_P25, KM_P75) |>
+  kable(caption = "Metales con censura ≤ 80 %: mediana KM [P25–P75] por isla y campaña")
+```
+
+## Por evento de muestreo (colonia × campaña)
+
+Replicación real del diseño: cada colonia × campaña es un único evento de muestreo (plan v4).
+
+```{r desc_evento}
+desc_evento <- larga |>
+  filter(principal) |>
+  group_by(simbolo, campania, isla, colonia) |>
+  group_modify(~ describir(.x$valor, .x$censurado)) |>
+  ungroup()
+write_xlsx(list(numerico = desc_evento, presentacion = presentar(desc_evento)),
+           file.path(DIR_TAB, "T06_descriptiva_evento.xlsx"))
+cat("Eventos:", n_distinct(paste(desc_evento$colonia, desc_evento$campania)), "\n")
+```
+
+## Comprobación del modelo lognormal
+
+Residuos estandarizados del modelo censurado log C ~ evento frente a cuantiles normales, con posiciones de Kaplan–Meier sobre los residuos (los censurados entran como censurados en su residuo).
+
+```{r residuos, fig.width=9, fig.height=6}
+res_qq <- larga |> filter(principal, simbolo %in% c("Zn", "B", "Cd", "V", "Hg", "Cr", "Al", "As"), !is.na(valor)) |>
+  group_by(simbolo) |>
+  group_modify(function(d, k) {
+    fit <- survreg(Surv(valor, !censurado, type = "left") ~ evento, data = d, dist = "lognormal")
+    r <- (log(d$valor) - predict(fit, type = "lp")) / fit$scale
+    M <- max(r) + 1
+    km <- survfit(Surv(M - r, !d$censurado) ~ 1)
+    sf <- stepfun(km$time, c(1, km$surv))            # S(t) = P(M − R > t)
+    rd <- r[!d$censurado]
+    F <- (sf(M - rd) + sf(M - rd - 1e-9)) / 2        # punto medio de P(R < r) y P(R ≤ r)
+    tibble(r = rd, F = pmin(pmax(F, 0.5 / nrow(d)), 1 - 0.5 / nrow(d)))
+  }) |> ungroup() |> mutate(z = qnorm(F))
+g_res <- ggplot(res_qq, aes(z, r)) + geom_abline(colour = "grey50") + geom_point(size = 1, colour = "#2c7fb8") +
+  facet_wrap(~ simbolo) + labs(x = "Cuantil normal (posiciones KM)", y = "Residuo estandarizado (detectados)",
+                              title = "Modelo lognormal censurado log C ~ evento: residuos frente a cuantiles normales")
+ggsave(file.path(DIR_FIG, "F04_residuos_lognormal.png"), g_res, width = 9, height = 6, dpi = 300)
+saveRDS(res_qq, file.path(DIR_DAT, "residuos_lognormal.rds"))
+g_res
+```
+
+# Figuras
+
+```{r fig_deteccion, fig.width=9, fig.height=5}
+det_camp <- larga |> filter(!excluida) |>
+  group_by(simbolo, campania) |>
+  summarise(pct_det = 100 * mean(!censurado), n = n(), .groups = "drop") |>
+  mutate(simbolo = factor(simbolo, levels = desc_global$simbolo))
+
+g1 <- ggplot(det_camp, aes(campania, simbolo, fill = pct_det)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = round(pct_det)), size = 3) +
+  scale_fill_gradient(low = "grey95", high = "#2c7fb8", limits = c(0, 100), name = "% detectados") +
+  labs(x = NULL, y = NULL, title = "Frecuencia de detección por metal y campaña") +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+ggsave(file.path(DIR_FIG, "F01_deteccion_metal_campania.png"), g1, width = 9, height = 5, dpi = 300)
+g1
+```
+
+```{r fig_islas, fig.width=11, fig.height=7}
+d24 <- larga |>
+  filter(principal, campania == "2024 (nov-dic)", simbolo %in% metales_buenos) |>
+  mutate(estado = if_else(censurado, "Censurado (en el umbral)", "Detectado"))
+
+g2 <- ggplot(d24, aes(isla, valor)) +
+  geom_jitter(aes(shape = estado, colour = estado), width = 0.15, height = 0, size = 1.8) +
+  scale_shape_manual(values = c(6, 16), name = NULL) +
+  scale_colour_manual(values = c("grey55", "#2c7fb8"), name = NULL) +
+  scale_y_log10() +
+  facet_wrap(~ simbolo, scales = "free_y") +
+  labs(x = NULL, y = "mg/kg (escala log)", title = "Concentraciones por isla, crucero 2024 nov-dic",
+       subtitle = "Censurados dibujados en su umbral; su valor real es inferior") +
+  theme(axis.text.x = element_text(angle = 40, hjust = 1), legend.position = "bottom")
+ggsave(file.path(DIR_FIG, "F02_metales_isla_2024.png"), g2, width = 11, height = 7, dpi = 300)
+g2
+```
+
+```{r fig_huecos, fig.width=9, fig.height=4}
+g3 <- larga |> filter(simbolo %in% c("Cr", "Hg"), !excluida) |>
+  mutate(estado = if_else(censurado, "Censurado (en el umbral)", "Detectado")) |>
+  ggplot(aes(valor, fill = estado)) +
+  geom_histogram(bins = 40, colour = "white") +
+  scale_x_log10() +
+  facet_wrap(~ simbolo, scales = "free") +
+  scale_fill_manual(values = c("grey60", "#d95f0e"), name = NULL) +
+  labs(x = "mg/kg (escala log)", y = "Muestras",
+       title = "Cr y Hg: hueco entre el umbral y el menor valor detectado") +
+  theme(legend.position = "bottom")
+ggsave(file.path(DIR_FIG, "F03_huecos_Cr_Hg.png"), g3, width = 9, height = 4, dpi = 300)
+g3
+```
+
+# Notas para los bloques siguientes
+
+-   **B1 (islas, 2024 nov-dic):** regresión censurada (`survreg`, lognormal, censura izquierda) con isla + longitud + sexo. El peso varía mucho entre islas (proxy de edad; la temporada de nacimientos empieza antes en el oeste).
+-   **B4 (2014 frente a 2024):** colonias repetidas (Barrington, Post Office, Punta Suárez) y extensión a las islas con ambos años. Sin efecto de lote, porque todo se analizó junto; las diferencias de época y edad siguen siendo una limitación.
+-   **Cromo y mercurio (plan v6, D1):** censurados en el menor valor cuantificado (Hg < 0,93; Cr < 9,9) y analizados como el resto de metales. `valor_orig` conserva el LR del laboratorio.
+-   **Muestras 12 y 119 (plan v6, D2):** los dos valores anulados están como NA en `valor`; no hay sensibilidades con ellos.
+
+# Sesión
+
+```{r sesion}
+sessionInfo()
+```
